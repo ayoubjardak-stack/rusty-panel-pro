@@ -1,0 +1,37 @@
+{
+  "id": "rust-game",
+  "name": "Rust",
+  "version": "1.0.0",
+  "author": "Ayoub Jardak",
+  "description": "The survival game by Facepunch: gather, build and raid.",
+  "note": "The download is about 15 GB, and a normal map needs 12 GB of memory. The first start makes the map, which takes a while.",
+  "website": "https://rust.facepunch.com",
+  "image": "cm2network/steamcmd:latest",
+  "arch": ["x64"],
+  "memory": { "min_mb": 6144, "recommended_mb": 12288 },
+  "ports": [
+    { "id": "game", "name": "Game", "protocol": "udp", "port": 28015 },
+    { "id": "query", "name": "Server list", "protocol": "udp", "port": 28017 },
+    { "id": "app", "name": "Rust+ phone app", "protocol": "tcp", "port": 28082 },
+    { "id": "rcon", "name": "Console", "protocol": "tcp", "port": 28016, "private": true }
+  ],
+  "settings": [
+    { "name": "SERVER_NAME", "label": "Server name", "default": "A Rust server", "required": true, "help": "Shown in the game's server list." },
+    { "name": "SERVER_DESCRIPTION", "label": "Description", "default": "Made with Rusty Panel Pro" },
+    { "name": "MAX_PLAYERS", "label": "Players at most", "kind": "number", "default": "50", "min": 1, "max": 500 },
+    { "name": "WORLD_SIZE", "label": "Map size", "kind": "number", "default": "3500", "min": 1000, "max": 6000, "help": "A bigger map needs more memory. Changing it makes a new map." },
+    { "name": "WORLD_SEED", "label": "Map seed", "kind": "number", "default": "1337", "min": 0, "max": 2147483647, "help": "Another number is another map." },
+    { "name": "SAVE_SECONDS", "label": "Save every ... seconds", "kind": "number", "default": "600", "min": 60, "max": 3600 },
+    { "name": "PVE", "label": "Players can't hurt each other", "kind": "switch", "default": "false" },
+    { "name": "EXTRA_ARGS", "label": "More start options", "help": "For example: +server.url \"https://example.com\"" },
+    { "name": "RCON_PASSWORD", "label": "Console password", "kind": "secret", "random": true, "help": "The panel uses it to send commands." }
+  ],
+  "ready": "Server startup complete",
+  "stop": "quit",
+  "stop_seconds": 120,
+  "console": { "type": "webrcon", "port": "rcon", "password": "RCON_PASSWORD" },
+  "players": {
+    "joined": "(?:^|\\s)[\\d.]+:\\d+/\\d+/(?P<name>.+?) joined \\[",
+    "left": "(?:^|\\s)[\\d.]+:\\d+/\\d+/(?P<name>.+?) disconnecting: "
+  }
+}

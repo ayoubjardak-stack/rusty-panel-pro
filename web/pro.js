@@ -1,0 +1,755 @@
+// Rusty Panel Pro: the pages around the servers. The server's own tabs are in app.js.
+"use strict";
+
+const WEBSITE = "https://rustypanel.vercel.app/";
+const MB_STEP = 256;
+
+// ---------- small drawings ----------
+const ICONS = {
+  home: '<path d="M4 11 12 4l8 7"/><path d="M6 10v9h12v-9"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M3 19c0-3.5 2.7-5.5 6-5.5s6 2 6 5.5"/><path d="M16 5.2a3.5 3.5 0 0 1 0 5.6M18 14c1.9 .8 3 2.5 3 5"/>',
+  puzzle: '<path d="M5 8h4V7a2 2 0 1 1 4 0v1h4v4h1a2 2 0 1 1 0 4h-1v4H5v-4h1a2 2 0 1 0 0-4H5z"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/>',
+  list: '<path d="M8 6h12M8 12h12M8 18h12"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8M16 7l3 3"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  play: '<path d="M8 5v14l11-7z" fill="currentColor"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
+  again: '<path d="M19 12a7 7 0 1 1-2-5"/><path d="M19 4v4h-4"/>',
+  menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  book: '<path d="M5 5a2 2 0 0 1 2-2h12v16H7a2 2 0 0 0-2 2z"/><path d="M19 19v2H7"/>',
+  clock: '<circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/>',
+  net: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M12 7.5V12M12 12l-5.5 4M12 12l5.5 4"/>',
+  down: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>',
+  exit: '<path d="M10 4H5v16h5M14 8l4 4-4 4M18 12H9"/>',
+};
+const ico = (name, cls = "") => `<svg class="ico ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ""}</svg>`;
+
+// A box seen from a corner, in the kind's own colours. Games bring their own picture.
+const CUBES = { java: ["#7fd08c", "#3f9d5a", "#2c7a44"], bedrock: ["#9fb6ff", "#5b78e0", "#3c55b4"], proxy: ["#ffd27a", "#e09a2f", "#b87418"], custom: ["#c9cedd", "#8a90a8", "#666c84"] };
+const cube = (kind) => { const [a, b, c] = CUBES[kind] || CUBES.custom; return `<svg viewBox="0 0 48 48" class="kind-ico" aria-hidden="true"><path fill="${a}" d="M24 6 41 15 24 24 7 15z"/><path fill="${b}" d="M7 15 24 24v18L7 33z"/><path fill="${c}" d="M41 15 24 24v18l17-9z"/></svg>`; };
+const botIcon = `<svg viewBox="0 0 48 48" class="kind-ico" aria-hidden="true"><path d="M24 6v6" stroke="#8fd6c8" stroke-width="3" stroke-linecap="round"/><rect x="9" y="12" width="30" height="26" rx="8" fill="#3aa792"/><circle cx="18" cy="24" r="3.5" fill="#fff"/><circle cx="30" cy="24" r="3.5" fill="#fff"/><path d="M18 31.5h12" stroke="#fff" stroke-width="2.5" stroke-linecap="round"/></svg>`;
+const isProxy = (s) => ["velocity", "waterdogpe"].includes(s.flavor);
+function kindIcon(s) {
+  if (s.edition === "game") return s.game_missing ? phIcon(s.flavor, "kind-ico ph") : `<img class="kind-ico" src="/api/games/${esc(s.flavor)}/icon" alt="" data-ph="${esc(s.flavor_label)}">`;
+  if (s.edition === "bot") return botIcon;
+  return cube(isProxy(s) ? "proxy" : s.flavor === "custom" ? "custom" : s.edition);
+}
+// A game without a picture gets its first letters.
+document.addEventListener("error", (e) => { const t = e.target; if (t.tagName === "IMG" && t.dataset.ph) t.outerHTML = phIcon(t.dataset.ph, t.className + " ph"); }, true);
+
+const EDITION = { java: "Minecraft Java", bedrock: "Minecraft Bedrock", bot: "Bot", game: "Game" };
+const kindText = (s) => (s.edition === "game" ? s.flavor_label : s.edition === "bot" ? langName(s) : `${s.flavor_label}${s.flavor === "custom" || !s.version ? "" : " " + s.version}`);
+const STATUS = { running: "Online", starting: "Starting", stopping: "Stopping", installing: "Getting ready", stopped: "Offline" };
+const gb = (mb) => (mb >= 1024 ? `${Math.round((mb / 1024) * 10) / 10} GB` : `${mb} MB`);
+const coresText = (c) => (c ? `${Math.round(c) / 100} ${c === 100 ? "core" : "cores"}` : "No limit");
+
+// "2 days", "5 hours", "12 minutes" until a time.
+function untilText(t) {
+  const s = Math.max(0, t - Date.now() / 1000), n = (v, w) => `${v} ${w}${v === 1 ? "" : "s"}`;
+  return s >= 172800 ? n(Math.floor(s / 86400 + 0.05), "day") : s >= 5400 ? n(Math.round(s / 3600), "hour") : n(Math.max(1, Math.round(s / 60)), "minute");
+}
+const mine = (s) => isAdmin() || (state.me && s.owner === state.me.id);
+
+// The line about renewing, for a card or a server's page. Empty when it never has to be.
+function renewHtml(s) {
+  if (!s.expires_at) return "";
+  const over = s.expires_at * 1000 <= Date.now(), left = s.expires_at - Date.now() / 1000;
+  const cls = over ? "over" : left < 86400 ? "soon" : "";
+  const files = s.deleted_at ? (s.deleted_at * 1000 <= Date.now() ? "Its files are being deleted." : `<b>Its files are deleted on ${esc(fmtDate(s.deleted_at))}.</b>`) : over ? "Its files are kept." : "";
+  const text = over ? `Time is up, so it's stopped. ${files}` : `Renew within ${esc(untilText(s.expires_at))}, or it stops.${s.deleted_at && left < 86400 ? " " + files : ""}`;
+  return `<div class="renew ${cls}">${ico("clock")}<span>${text}</span>${mine(s) ? `<button class="btn-sm ${cls ? "btn-primary" : ""}" data-renew="${esc(s.id)}">Renew</button>` : ""}</div>`;
+}
+function bindRenew(root, after) {
+  $$("[data-renew]", root).forEach((b) => (b.onclick = async () => {
+    b.disabled = true;
+    const r = await run(() => api("POST", `/servers/${b.dataset.renew}/renew`));
+    if (r) toast(`Renewed. The next time is ${fmtDate(r.expires_at)}.`);
+    after && after();
+  }));
+}
+
+// ---------- look ----------
+const DARK_THEMES = ["midnight", "slate", "forest", "grape", "amoled"];
+function applyLook(look) {
+  state.look = { ...state.look, ...look };
+  const l = state.look, root = document.documentElement;
+  const lightNow = window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches;
+  const theme = l.theme === "auto" ? (lightNow ? "light" : "midnight") : l.theme;
+  root.dataset.theme = theme;
+  root.dataset.dark = DARK_THEMES.includes(theme) ? "1" : "";
+  root.dataset.corners = l.corners || "round";
+  if (/^#[0-9a-f]{6}$/i.test(l.accent)) {
+    root.style.setProperty("--accent", l.accent);
+    root.style.setProperty("--accent-2", lighten(l.accent));
+    // Dark letters on a light accent, so the buttons stay readable.
+    const n = parseInt(l.accent.slice(1), 16);
+    root.style.setProperty("--on-accent", (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) > 140 ? "#1b1206" : "#fff");
+  }
+  let css = $("#own-css");
+  if (!css) { css = document.createElement("style"); css.id = "own-css"; document.head.appendChild(css); }
+  css.textContent = l.custom_css || "";
+  const tab = $("link[rel=icon]");
+  if (tab) { tab.href = brandIcon(); if (l.icon) tab.removeAttribute("type"); }
+  document.title = l.panel_name;
+}
+if (window.matchMedia) matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => applyLook({}));
+const brandIcon = () => (state.look.icon ? `/brand?v=${esc(state.look.icon_stamp)}` : "/rusty-panel-pro-icon.svg?v=1");
+function brandHtml() { return `<img src="${brandIcon()}" alt=""><span class="brand-name">${esc(state.look.panel_name)}</span><span class="beta">Beta</span>`; }
+
+// The line under every page.
+function footerHtml() {
+  const l = state.look;
+  return `<footer class="foot">${l.footer_text ? `<div class="foot-own">${esc(l.footer_text)}</div>` : ""}
+    <a href="${WEBSITE}" target="_blank" rel="noopener">${WEBSITE}</a><span>Rusty Panel Pro ${esc(l.version || "")}</span><span>© 2026 Ayoub Jardak</span></footer>`;
+}
+
+// ---------- the frame around every page ----------
+async function shell(active, html) {
+  const [servers, ext, sys] = await Promise.all([api("GET", "/servers").catch(() => []), api("GET", "/extensions/pages").catch(() => ({ pages: [] })), api("GET", "/system").catch(() => ({}))]);
+  state.servers = servers; state.extPages = ext.pages; state.sys = sys;
+  const link = (key, icon, label, href = "#/" + key) => `<a href="${href}" class="${active === key ? "active" : ""}">${icon ? ico(icon) : ""}<span class="ellip">${esc(label)}</span></a>`;
+  const serverLink = (s) => `<a href="#/server/${s.id}" class="${active === s.id ? "active" : ""}"><span class="dot ${s.status}"></span><span class="ellip">${esc(s.name)}</span></a>`;
+  const own = isAdmin() ? servers.filter((s) => !s.owner || s.owner === state.me.id) : servers;
+  const others = servers.length - own.length;
+  $("#app").innerHTML = `
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <a class="brand" href="#/">${brandHtml()}</a>
+      ${sys.may_create ? `<button class="btn-primary new-big" id="nav-create">${ico("plus")} New server</button>` : ""}
+      <nav class="nav">
+        ${link("dashboard", "home", "Servers")}
+        ${isAdmin() ? link("users", "users", "Users") + link("extensions", "puzzle", "Games and extensions") + link("settings", "gear", "Admin settings") + link("audit", "list", "Activity") : ""}
+        ${link("account", "key", "My account")}
+        ${state.extPages.map((x) => link("ext:" + x.id, "puzzle", x.name, "#/extension/" + esc(x.id))).join("")}
+        ${own.length ? `<div class="nav-title">${others ? "Your servers" : "Jump to"}</div>${own.slice(0, 40).map(serverLink).join("")}` : ""}
+      </nav>
+      <div class="sidebar-foot" id="side-foot">${footHtml()}</div>
+    </aside>
+    <div class="shade" id="shade"></div>
+    <div class="main">
+      <header class="topbar">
+        <button class="btn-icon menu-btn" id="menu-btn" aria-label="Menu">${ico("menu")}</button>
+        <div class="crumb ellip" id="crumb"></div>
+        <div class="user"><a href="#/account" class="who"><span class="avatar">${esc(state.me.username[0].toUpperCase())}</span><span class="who-name">${esc(state.me.username)}${isAdmin() ? `<small>Admin</small>` : ""}</span></a>
+          <button class="btn-icon" id="logout" title="Sign out" aria-label="Sign out">${ico("exit")}</button></div>
+      </header>
+      ${state.look.announcement ? `<div class="announce">${esc(state.look.announcement)}</div>` : ""}
+      <main class="content">${html}</main>
+      ${footerHtml()}
+    </div>
+  </div>`;
+  if ($("#nav-create")) $("#nav-create").onclick = () => newServer();
+  const side = (open) => document.body.classList.toggle("side-open", open);
+  side(false);
+  $("#menu-btn").onclick = () => side(!document.body.classList.contains("side-open"));
+  $("#shade").onclick = () => side(false);
+  $$("#sidebar a").forEach((a) => a.addEventListener("click", () => side(false)));
+  loadVersion().then(() => { if ($("#side-foot")) $("#side-foot").innerHTML = footHtml(); });
+  $("#logout").onclick = async () => { await run(() => api("POST", "/logout")); state.me = null; location.hash = "#/login"; };
+}
+function footHtml() {
+  const v = state.version;
+  return `<a class="docs-link" href="https://rusty-panel.vercel.app/docs.html" target="_blank" rel="noopener">${ico("book")} Guides</a>
+    ${v && v.update_available && isAdmin() ? `<a class="update-pill" href="#/settings/about">Update to ${esc(v.latest)}</a>` : ""}`;
+}
+
+// ---------- all servers ----------
+const meter = (label, used, max, text) => `<div class="meter"><div class="meter-top"><span>${label}</span><b>${text}</b></div><div class="bar ${max && used / max > 0.9 ? "full" : ""}"><div style="width:${max ? Math.min(100, (used / max) * 100) : 0}%"></div></div></div>`;
+
+// What's wrong with this computer, and how to fix it. Only admins get these facts.
+function hostAlerts(sys) {
+  const out = [];
+  if (sys.docker_error) out.push(`<b>Docker isn't answering, so no server can start.</b> On the computer that runs the panel, type <span class="mono">sudo systemctl restart docker</span>. It said: ${esc(sys.docker_error)}`);
+  else if (sys.docker && (!sys.docker.memory_limit || !sys.docker.cpu_limit)) {
+    out.push(`<b>This Linux can't hold servers to their ${!sys.docker.memory_limit ? "memory" : "processor"} limit, so your users' servers can't start.</b> ${!sys.docker.memory_limit
+      ? `On a Raspberry Pi, add <span class="mono">cgroup_enable=memory cgroup_memory=1</span> to the end of the line in <span class="mono">/boot/firmware/cmdline.txt</span> and restart it.` : "Your Linux needs a kernel with processor limits (CFS quota)."} Your own servers do start.`);
+  }
+  if (sys.given && sys.memory_total && sys.given.memory_mb * 1048576 > sys.memory_total) out.push(`Your servers may use ${gb(sys.given.memory_mb)} of memory together, and this computer has ${fmtBytes(sys.memory_total)}. That's fine while they don't all run at the same time.`);
+  return out.map((t) => `<div class="note warn small">${t}</div>`).join("");
+}
+
+function serverCard(s) {
+  const on = s.status === "running", mem = s.memory_mb * 1048576;
+  const sub = [kindText(s), isAdmin() && s.owner_name ? s.owner_name : ""].filter(Boolean).map(esc).join(" &middot; ");
+  const port = s.port ? `<span class="mono">${esc(location.hostname)}:${s.port}</span>` : "";
+  return `<article class="s-card ${s.status}" data-id="${esc(s.id)}">
+    <a class="s-main" href="#/server/${s.id}">${kindIcon(s)}<div class="s-text"><div class="s-name ellip">${esc(s.name)}</div><div class="s-sub ellip">${sub}</div></div><span class="pill ${s.status}">${STATUS[s.status] || esc(s.status)}</span></a>
+    <div class="s-facts">
+      ${s.edition === "bot" ? "" : `<div><span>Players</span><b>${on ? s.players.length : 0}${s.max_players ? " / " + s.max_players : ""}</b></div>`}
+      <div><span>Processor</span><b>${on ? s.cpu.toFixed(0) + "%" : "-"}${s.cpu_limit ? ` <small>of ${s.cpu_limit}%</small>` : ""}</b></div>
+      <div><span>Memory</span><b>${on ? fmtBytes(s.memory_used) : "-"} <small>of ${gb(s.memory_mb)}</small></b><div class="bar"><div style="width:${on ? Math.min(100, (s.memory_used / mem) * 100) : 0}%"></div></div></div>
+    </div>
+    ${renewHtml(s)}
+    <div class="s-foot"><div class="s-addr ellip">${port}</div><div class="row">${can("power") ? powerButtons(s, true) : ""}</div></div></article>`;
+}
+
+async function pageDashboard() {
+  await shell("dashboard", `<div class="page-head"><div><h1>Servers</h1><div class="muted" id="d-sub"></div></div>
+      <div class="row" id="d-tools"><div class="seg" id="d-seg"></div></div></div>
+    <div id="d-alerts"></div><div class="meters" id="d-stats"></div><div class="s-grid" id="d-list"></div>`);
+  $("#crumb").textContent = "Servers";
+  let show = sessionStorage.getItem("show") || "all", last = "";
+  const draw = async () => {
+    const [sys, all] = await Promise.all([api("GET", "/system"), api("GET", "/servers")]);
+    state.servers = all; state.sys = sys;
+    all.forEach(syncNavDot);
+    const kinds = [["all", "All", () => true], ["servers", "Servers", (s) => s.edition !== "bot"], ["bots", "Bots", (s) => s.edition === "bot"], ["mine", "Mine", (s) => !s.owner || s.owner === state.me.id]]
+      .filter(([k]) => k === "all" || (k === "mine" ? isAdmin() && all.some((s) => s.owner && s.owner !== state.me.id) : all.some((s) => s.edition === "bot") && all.some((s) => s.edition !== "bot")));
+    if (!kinds.some(([k]) => k === show)) show = "all";
+    const list = all.filter(kinds.find(([k]) => k === show)[2]);
+    const players = all.filter((s) => s.count_players && s.status === "running").reduce((n, s) => n + s.players.length, 0);
+    $("#d-sub").textContent = all.length ? `${sys.running} of ${all.length} online${players ? `, ${players} ${players === 1 ? "player" : "players"}` : ""}` : "";
+    $("#d-seg").innerHTML = kinds.length > 1 ? kinds.map(([k, l]) => `<button class="${k === show ? "on" : ""}" data-k="${k}">${l}</button>`).join("") : "";
+    $$("#d-seg button").forEach((b) => (b.onclick = () => { show = b.dataset.k; sessionStorage.setItem("show", show); last = ""; draw(); }));
+    $("#d-alerts").innerHTML = isAdmin() ? hostAlerts(sys) : "";
+    $("#d-stats").innerHTML = isAdmin()
+      ? meter("Processor", sys.cpu, 100, sys.cpu.toFixed(0) + "%") + meter("Memory", sys.memory_used, sys.memory_total, `${fmtBytes(sys.memory_used)} of ${fmtBytes(sys.memory_total)}`) + meter("Memory given to servers", sys.given.memory_mb * 1048576, sys.memory_total, gb(sys.given.memory_mb))
+      : sys.limits ? meter("Your servers", sys.limits.used.servers, sys.limits.max.servers, `${sys.limits.used.servers} of ${sys.limits.max.servers}`) + meter("Your memory", sys.limits.used.memory_mb, sys.limits.max.memory_mb, `${gb(sys.limits.used.memory_mb)} of ${gb(sys.limits.max.memory_mb)}`) + meter("Your processor", sys.limits.used.cpu, sys.limits.max.cpu, `${sys.limits.used.cpu / 100} of ${coresText(sys.limits.max.cpu)}`) : "";
+    const html = list.length ? list.map(serverCard).join("") : `<div class="welcome"><div class="welcome-ico">${cube("java")}${cube("proxy")}${cube("bedrock")}</div><h2>${all.length ? "Nothing here" : "No servers yet"}</h2>
+      <p class="muted">${sys.may_create ? "Pick a game, give it a name, and it's ready to play in a few minutes." : "Ask an admin to give you a server."}</p>${sys.may_create ? `<button class="btn-primary btn-lg" id="d-new">${ico("plus")} Make your first server</button>` : ""}</div>`;
+    // Only when something changed, so a button isn't swapped under the pointer.
+    if (html === last) return;
+    last = html;
+    const box = $("#d-list");
+    box.innerHTML = html;
+    bindPower(box, draw); bindRenew(box, draw);
+    if ($("#d-new")) $("#d-new").onclick = () => newServer();
+  };
+  await draw();
+  every(3000, () => draw().catch(() => {}));
+}
+
+// ---------- making a server ----------
+// How much this user can still give a new server. `now` is what this server has already.
+async function room(now = { memory_mb: 0, cpu: 0 }) {
+  const sys = await api("GET", "/system"), l = sys.limits;
+  if (!l) return { memory: Math.max(1024, Math.floor((sys.memory_total || 17179869184) / 1048576)), cpu: ((sys.docker && sys.docker.cpus) || 4) * 100, limited: false, sys };
+  return { memory: Math.max(0, l.max.memory_mb - l.used.memory_mb + now.memory_mb), cpu: Math.max(0, l.max.cpu - l.used.cpu + now.cpu), servers: l.max.servers - l.used.servers, limited: true, sys };
+}
+
+// Memory and processor, as sliders with a number next to them.
+function powerFields(r, mem, cpu, least = 512) {
+  const top = Math.max(least, r.memory), step = least < 512 ? 64 : MB_STEP;
+  mem = Math.max(least, Math.min(mem, top));
+  const c = r.limited ? Math.min(cpu || 100, r.cpu) || r.cpu : cpu;
+  return `<div class="slide" data-slide="mem"><div class="slide-top"><b>Memory</b><span class="slide-num"><input name="memory_mb" type="number" min="${least}" ${r.limited ? `max="${top}"` : ""} step="1" value="${mem}"> MB</span></div>
+      <input type="range" min="${least}" max="${top}" step="${step}" value="${mem}" aria-label="Memory"><div class="muted small" data-say></div></div>
+    <div class="slide" data-slide="cpu"><div class="slide-top"><b>Processor</b><span class="slide-num"><input name="cpu" type="number" min="${r.limited ? 10 : 0}" ${r.limited ? `max="${r.cpu}"` : ""} step="1" value="${c}"> %</span></div>
+      <input type="range" min="${r.limited ? 10 : 0}" max="${r.cpu}" step="10" value="${c}" aria-label="Processor"><div class="muted small" data-say></div></div>`;
+}
+function bindSlides(root, r) {
+  $$("[data-slide]", root).forEach((d) => {
+    const n = $("input[type=number]", d), s = $("input[type=range]", d), say = $("[data-say]", d), mem = d.dataset.slide === "mem";
+    const tell = () => {
+      const v = Number(n.value) || 0;
+      say.textContent = mem ? `${gb(v)}${r.limited ? `. You have ${gb(r.memory)} left to give.` : `. This computer has ${gb(r.memory)}.`}` : v ? `${coresText(v)}. 100% is one processor core.${r.limited ? ` You have ${coresText(r.cpu)} left to give.` : ""}` : "No limit: it can use every core.";
+      s.style.setProperty("--at", `${((s.value - s.min) / Math.max(1, s.max - s.min)) * 100}%`);
+    };
+    s.oninput = () => { n.value = s.value; tell(); };
+    n.oninput = () => { s.value = n.value; tell(); };
+    tell();
+  });
+}
+
+// A game's own settings.
+function gameField(f, value, set = false) {
+  const n = `name="g:${esc(f.name)}"`, label = `<b>${esc(f.label)}</b>${f.help ? ` &nbsp;${esc(f.help)}` : ""}`;
+  if (f.kind === "switch") return `<label class="switch-row"><input type="checkbox" ${n} ${value === "true" ? "checked" : ""}><span class="switch"></span><span style="margin:0">${label}</span></label>`;
+  if (f.kind === "choice") return `<label><span>${label}</span><select ${n}>${f.choices.map((c) => `<option ${c === value ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></label>`;
+  if (f.kind === "secret") return `<label><span>${label}</span><input type="password" autocomplete="new-password" ${n} placeholder="${set ? "Hidden. Type here to change it." : f.random ? "Leave empty for a random one" : "None"}"></label>`;
+  return `<label><span>${label}</span><input ${n} ${f.kind === "number" ? `type="number" ${f.min != null ? `min="${f.min}"` : ""} ${f.max != null ? `max="${f.max}"` : ""}` : `maxlength="500"`} ${f.required ? "required" : ""} value="${esc(value)}"></label>`;
+}
+const gameFields = (game, value, set) => { const [on, rest] = [game.settings.filter((f) => f.kind === "switch"), game.settings.filter((f) => f.kind !== "switch")]; const draw = (f) => gameField(f, value(f), set); return [rest.map(draw).join(""), on.map(draw).join("")]; };
+function gameValues(form, game) {
+  const out = {};
+  for (const f of game.settings) {
+    const el = form.elements["g:" + f.name];
+    if (!el || (f.kind === "secret" && !el.value)) continue;
+    out[f.name] = f.kind === "switch" ? String(el.checked) : el.value;
+  }
+  return out;
+}
+
+async function newServer(pick) {
+  const [fl, g, sys] = await Promise.all([api("GET", "/flavors"), api("GET", "/games"), api("GET", "/system")]);
+  const shown = (l) => l.filter((x) => !fl.hidden.includes(x.id));
+  const java = shown(fl.java), bedrock = shown(fl.bedrock).filter((x) => !fl.not_here.includes(x.id)), langs = fl.bots_enabled ? shown(fl.bot) : [];
+  if (pick) return newDetails(pick, { fl, g, java, bedrock });
+  const full = sys.limits && sys.limits.used.servers >= sys.limits.max.servers;
+  const tile = (id, icon, name, text, off = "") => `<button type="button" class="tile" data-pick="${esc(id)}" ${off ? "disabled" : ""}>${icon}<b>${esc(name)}</b><span class="muted small">${esc(off || text)}</span></button>`;
+  const hiddenHere = shown(fl.bedrock).length - bedrock.length;
+  const m = modal(`<h2>What do you want to run?</h2>
+    ${full ? `<div class="note warn small">You have ${sys.limits.used.servers} of ${sys.limits.max.servers} servers, so there's no room for one more. Delete one first, or ask an admin.</div>` : ""}
+    <div class="tiles">
+      ${java.length ? tile("java", cube("java"), "Minecraft Java", "Paper, Vanilla, Fabric, Forge and more") : ""}
+      ${bedrock.length ? tile("bedrock", cube("bedrock"), "Minecraft Bedrock", "For phones, consoles and Windows") : hiddenHere ? tile("x", cube("bedrock"), "Minecraft Bedrock", "", "Mojang makes it for x64 computers only") : ""}
+      ${g.games.map((x) => tile("game:" + x.id, `<img class="kind-ico" src="/api/games/${esc(x.id)}/icon" alt="" data-ph="${esc(x.name)}">`, x.name, x.description, x.runs_here ? "" : `It doesn't run on this kind of processor (${g.arch})`)).join("")}
+      ${java.some((x) => x.id === "velocity") && java.some((x) => x.id === "paper") ? tile("network", cube("proxy"), "Minecraft network", "A proxy and two servers, connected for you") : ""}
+      ${langs.length ? tile("bot", botIcon, "Bot", "A Discord bot or another program") : ""}
+      ${isAdmin() ? `<button type="button" class="tile dashed" data-go="#/extensions">${ico("puzzle", "kind-ico")}<b>More games</b><span class="muted small">Get them from GitHub, or make your own</span></button>
+      <button type="button" class="tile dashed" data-pick="import">${ico("down", "kind-ico")}<b>Bring your own</b><span class="muted small">A .zip of a Minecraft server you have</span></button>` : ""}
+    </div><div class="modal-foot"><button data-close>Cancel</button></div>`, { wide: true });
+  $$("[data-pick]", m).forEach((b) => { if (full) b.disabled = true; b.onclick = () => { const p = b.dataset.pick; if (p === "import") return importModal(); if (p === "network") return networkModal(); if (p === "bot") return createBotModal(langs, fl.bot_examples); newDetails(p, { fl, g, java, bedrock }); }; });
+  $$("[data-go]", m).forEach((b) => (b.onclick = () => { closeModal(); location.hash = b.dataset.go; }));
+}
+
+const NO_EULA = ["pumpkin", "betteraltay", "pocketmine", "velocity", "waterdogpe"];
+
+// Who it's for: only admins pick, and only when there's someone to pick.
+async function ownerField(owner = "") {
+  if (!isAdmin()) return "";
+  const users = (await api("GET", "/users").catch(() => [])).filter((u) => u.id !== state.me.id);
+  if (!users.length) return "";
+  return `<label><span><b>Belongs to</b> &nbsp;- a user's server counts in their limits and has to be renewed</span><select name="owner"><option value="">Admins</option>${users.map((u) => `<option value="${esc(u.id)}" ${u.id === owner ? "selected" : ""}>${esc(u.username)}</option>`).join("")}</select></label>`;
+}
+
+async function newDetails(kind, { g, java, bedrock }) {
+  const [r, st, owner] = await Promise.all([room(), isAdmin() ? api("GET", "/settings").catch(() => ({})) : {}, ownerField()]);
+  const game = kind.startsWith("game:") ? g.games.find((x) => x.id === kind.slice(5)) : null;
+  const flavors = kind === "java" ? java : bedrock;
+  const first = game ? null : flavors.find((x) => x.id === (kind === "java" ? "paper" : "bedrock")) || flavors[0];
+  const least = game ? game.memory.min_mb : 512, best = game ? game.memory.recommended_mb : st.default_memory_mb || 2048;
+  const groups = game ? [] : [...new Set(flavors.map((x) => x.group))];
+  const m = modal(`<div class="modal-title">${game ? `<img class="kind-ico" src="/api/games/${esc(game.id)}/icon" alt="" data-ph="${esc(game.name)}">` : cube(kind)}<h2>New ${esc(game ? game.name : EDITION[kind])} server</h2></div>
+    ${r.limited && r.memory < least ? `<div class="note warn small">It needs ${gb(least)} of memory, and you have ${gb(r.memory)} left to give.</div>` : ""}
+    <form id="ns">
+      <label><span><b>Name</b></span><input name="name" required maxlength="60" placeholder="${game ? `My ${esc(game.name)} server` : "My survival world"}" autocomplete="off"></label>
+      ${game ? (game.note ? `<div class="note small">${esc(game.note)}</div>` : "") : `<div class="form-grid">
+        <label><span><b>Type</b></span><select name="flavor">${groups.map((x) => `<optgroup label="${esc(x)}">${flavors.filter((y) => y.group === x).map((y) => `<option value="${y.id}">${esc(y.label)}</option>`).join("")}</optgroup>`).join("")}</select></label>
+        <label id="ns-ver"><span><b>Version</b></span><select name="version"><option value="latest">Latest</option></select></label></div>
+      <div class="note small" id="ns-note"></div>`}
+      ${powerFields(r, best, r.limited ? 100 : 0, least)}
+      ${game ? `<div class="form-grid">${gameFields(game, (f) => f.default, false)[0]}</div>${gameFields(game, (f) => f.default, false)[1]}` : ""}
+      ${owner}
+      <details class="more"><summary>More options</summary><div class="form-grid">
+        <label><span><b>Port</b> &nbsp;- the number players connect to</span><input name="port" type="number" min="1024" max="65535" placeholder="Pick a free one for me"></label></div>
+        ${r.limited ? `<p class="muted small">You can use ports ${r.sys.user_ports[0]} to ${r.sys.user_ports[1]}.</p>` : ""}</details>
+      ${game ? "" : `<label class="check" id="ns-eula"><input type="checkbox" name="accept_eula"> <span>I accept the <a href="https://aka.ms/MinecraftEULA" target="_blank" rel="noopener">Minecraft End User License Agreement (EULA)</a></span></label>`}
+      <div class="modal-foot"><button type="button" id="ns-back">Back</button><button class="btn-primary" id="ns-go">Make the server</button></div></form>`);
+  const f = $("#ns", m);
+  bindSlides(f, r);
+  f.elements.name.focus();
+  $("#ns-back", m).onclick = () => newServer();
+  let load = 0;
+  const type = async () => {
+    const x = flavors.find((y) => y.id === f.flavor.value), my = ++load;
+    $("#ns-note", m).textContent = x.note; $("#ns-note", m).style.display = x.note ? "" : "none";
+    const free = NO_EULA.includes(x.id);
+    $("#ns-eula", m).style.display = free ? "none" : ""; f.accept_eula.required = !free;
+    f.version.innerHTML = `<option value="latest">Latest</option>` + (x.id === "pumpkin" ? `<option value="nightly">Nightly build</option>` : "");
+    const none = ["custom", "bedrock", "betteraltay", "pocketmine", "waterdogpe"].includes(x.id);
+    $("#ns-ver", m).style.display = none ? "none" : "";
+    if (none || x.id === "pumpkin") return;
+    const v = await run(() => api("GET", "/versions/" + x.id));
+    if (v && my === load) f.version.innerHTML = `<option value="latest">Latest</option>` + v.versions.slice(0, 120).map((y) => `<option>${esc(y)}</option>`).join("");
+  };
+  if (!game) { f.flavor.value = first.id; f.flavor.onchange = type; type(); }
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { name: f.elements.name.value, edition: game ? "game" : kind, flavor: game ? game.id : f.flavor.value, version: game ? "" : f.version.value, memory_mb: Number(f.memory_mb.value), cpu: Number(f.cpu.value), accept_eula: !game && f.accept_eula.checked, owner: f.owner ? f.owner.value : "" };
+    if (f.port.value) body.port = Number(f.port.value);
+    if (game) body.values = gameValues(f, game);
+    $("#ns-go", m).disabled = true;
+    const s = await run(() => api("POST", "/servers", body));
+    $("#ns-go", m).disabled = false;
+    if (s) { closeModal(); location.hash = `#/server/${s.id}`; }
+  };
+}
+
+// ---------- users ----------
+async function pageUsers() {
+  if (!isAdmin()) { location.hash = "#/"; return; }
+  const [users, st] = await Promise.all([api("GET", "/users"), api("GET", "/settings")]);
+  await shell("users", `<div class="page-head"><div><h1>Users</h1><div class="muted">Each user gets their own servers, inside the limits you set.</div></div><button class="btn-primary" id="u-new">${ico("plus")} Add user</button></div>
+    <div class="s-grid">${users.map((u) => `<article class="s-card u-card"><div class="s-main"><span class="avatar big">${esc(u.username[0].toUpperCase())}</span><div class="s-text"><div class="s-name ellip">${esc(u.username)}${u.id === state.me.id ? ` <span class="muted small">(you)</span>` : ""}</div>
+        <div class="s-sub">${u.role === "admin" ? "Admin: no limits" : "User"}${u.two_factor ? " &middot; two-factor on" : ""}</div></div></div>
+      ${u.max ? `<div class="u-meters">${meter("Servers", u.used.servers, u.max.servers, `${u.used.servers} of ${u.max.servers}`)}${meter("Memory", u.used.memory_mb, u.max.memory_mb, `${gb(u.used.memory_mb)} of ${gb(u.max.memory_mb)}`)}${meter("Processor", u.used.cpu, u.max.cpu, `${u.used.cpu / 100} of ${coresText(u.max.cpu)}`)}</div>
+      <div class="muted small">${renewDays(u, st) ? `Renews every ${renewDays(u, st)} ${renewDays(u, st) === 1 ? "day" : "days"}` : "Never has to renew"}</div>` : ""}
+      <div class="s-foot"><div class="muted small">Since ${esc(new Date(u.created * 1000).toLocaleDateString())}</div><div class="row"><button class="btn-sm" data-edit="${u.id}">Edit</button>${u.id !== state.me.id ? `<button class="btn-sm btn-quiet" data-del="${u.id}">Delete</button>` : ""}</div></div></article>`).join("")}</div>`);
+  $("#crumb").textContent = "Users";
+  $("#u-new").onclick = () => userModal(null, st);
+  $$("[data-edit]").forEach((b) => (b.onclick = () => userModal(users.find((u) => u.id === b.dataset.edit), st)));
+  $$("[data-del]").forEach((b) => (b.onclick = () => deleteUser(users.find((u) => u.id === b.dataset.del))));
+}
+const renewDays = (u, st) => (u.limits.renew_days ?? st.renew_days);
+
+function deleteUser(u) {
+  const theirs = state.servers.filter((s) => s.owner === u.id);
+  const m = modal(`<h2>Delete ${esc(u.username)}?</h2><p class="muted">They're signed out and can't sign in any more.</p><form id="du">
+    ${theirs.length ? `<p><b>Their ${theirs.length === 1 ? "server" : theirs.length + " servers"}:</b> ${theirs.map((s) => esc(s.name)).join(", ")}</p>
+      <label class="check"><input type="radio" name="w" value="keep" checked> <span>Keep ${theirs.length === 1 ? "it" : "them"}, for the admins</span></label>
+      <label class="check"><input type="radio" name="w" value="delete"> <span>Delete ${theirs.length === 1 ? "it" : "them"} too, with all files and backups. This can't be undone.</span></label>` : ""}
+    <div class="modal-foot"><button type="button" data-close>Cancel</button><button class="btn-red">Delete ${esc(u.username)}</button></div></form>`);
+  $("#du", m).onsubmit = async (e) => {
+    e.preventDefault();
+    const all = !!e.target.w && e.target.w.value === "delete";
+    $$("button", m).forEach((b) => (b.disabled = true));
+    await run(() => api("DELETE", `/users/${u.id}?delete_servers=${all}`), "User deleted");
+    closeModal(); pageUsers();
+  };
+}
+
+let PERMS = [];
+async function userModal(u, st) {
+  if (!PERMS.length) PERMS = (await api("GET", "/permissions")).permissions;
+  const l = (u && u.limits) || {};
+  const lim = (name, label, help, value, normal, step = 1) => `<label><span><b>${label}</b> &nbsp;${help}</span><input name="${name}" type="number" min="0" step="${step}" value="${value ?? ""}" placeholder="${normal}, like everyone"></label>`;
+  const shared = state.servers.filter((s) => !u || s.owner !== u.id);
+  const m = modal(`<h2>${u ? "Edit " + esc(u.username) : "Add a user"}</h2><form id="uf">
+    <div class="form-grid">${u ? "" : `<label><span><b>Username</b></span><input name="username" required autocomplete="off"></label>`}
+    <label><span><b>${u ? "New password</b> &nbsp;- leave empty to keep it" : "Password</b> &nbsp;- 8 letters or more"}</span><input name="password" type="password" autocomplete="new-password" ${u ? "" : "required"} minlength="8"></label></div>
+    <div class="choice"><label><input type="radio" name="role" value="user" ${!u || u.role === "user" ? "checked" : ""}><div><b>User</b><span class="muted small">Has their own servers, with limits</span></div></label>
+      <label><input type="radio" name="role" value="admin" ${u && u.role === "admin" ? "checked" : ""}><div><b>Admin</b><span class="muted small">Can do everything, with no limits</span></div></label></div>
+    <div id="u-user"><h3>Limits</h3><p class="muted small" style="margin-top:-6px">Leave one empty to use the panel's normal limit.</p><div class="form-grid">
+      ${lim("max_servers", "Servers", "at most", l.max_servers, st.max_servers)}
+      ${lim("max_memory_mb", "Memory", "in MB, for all their servers together", l.max_memory_mb, st.max_memory_mb)}
+      ${lim("max_cpu", "Processor", "in %, for all together. 100 is one core.", l.max_cpu, st.max_cpu)}
+      ${lim("renew_days", "Renew every", "days. 0 is never.", l.renew_days, st.renew_days)}</div>
+      <details class="more" ${u && u.servers.length ? "open" : ""}><summary>Share other servers, and what they may do</summary>
+      <div class="muted small">Other servers they can open. These don't count in their limits.</div>
+      <div class="perm-grid">${shared.map((s) => `<label class="check"><input type="checkbox" name="srv" value="${s.id}" ${u && u.servers.includes(s.id) ? "checked" : ""}> <span>${esc(s.name)}</span></label>`).join("") || `<div class="muted small">There are none yet.</div>`}</div>
+      <div class="muted small">What they may do on every server they can open, their own too</div>
+      <div class="perm-grid">${PERMS.map((p) => `<label class="check"><input type="checkbox" name="perm" value="${p.id}" ${!u || u.permissions.includes(p.id) ? "checked" : ""}> <span>${esc(p.name)}</span></label>`).join("")}</div></details></div>
+    ${u && u.two_factor ? `<label class="check"><input type="checkbox" name="reset2fa"> <span>Turn off their two-factor sign-in (if they lost their phone)</span></label>` : ""}
+    <div class="modal-foot"><button type="button" data-close>Cancel</button><button class="btn-primary">${u ? "Save" : "Add user"}</button></div></form>`);
+  const f = $("#uf", m);
+  const toggle = () => ($("#u-user", m).style.display = f.role.value === "admin" ? "none" : "");
+  $$("[name=role]", f).forEach((r) => (r.onchange = toggle)); toggle();
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const n = (k) => (f[k].value === "" ? null : Number(f[k].value));
+    const body = { role: f.role.value, servers: $$("input[name=srv]:checked", f).map((c) => c.value), permissions: $$("input[name=perm]:checked", f).map((c) => c.value),
+      limits: { max_servers: n("max_servers"), max_memory_mb: n("max_memory_mb"), max_cpu: n("max_cpu"), renew_days: n("renew_days") } };
+    if (f.reset2fa && f.reset2fa.checked) body.reset_2fa = true;
+    if (f.password.value) body.password = f.password.value;
+    const ok = u ? await run(() => api("PUT", "/users/" + u.id, body), "Saved") : await run(() => api("POST", "/users", { ...body, username: f.username.value }), "User added");
+    if (ok) { closeModal(); pageUsers(); }
+  };
+}
+
+// ---------- admin settings ----------
+const ACCENTS = [["#f0803c", "Rust"], ["#f2b33d", "Gold"], ["#4fb477", "Green"], ["#2bb5b8", "Teal"], ["#4f8df5", "Blue"], ["#8b6cf6", "Purple"], ["#e264a8", "Pink"], ["#e5534b", "Red"]];
+const THEME_NAMES = { midnight: "Midnight", slate: "Slate", forest: "Forest", grape: "Grape", amoled: "Black", light: "Light", sand: "Sand", auto: "Like the device" };
+const SETTINGS_TABS = [["look", "Look"], ["limits", "Limits and renewals"], ["types", "Server types"], ["servers", "Servers"], ["links", "Connections"], ["https", "HTTPS"], ["about", "About"]];
+const field = (name, label, help, value, attrs = "") => `<label><span><b>${esc(label)}</b>${help ? ` &nbsp;${esc(help)}` : ""}</span><input name="${name}" value="${esc(value)}" ${attrs}></label>`;
+const switchRow = (name, on, label, help = "") => `<label class="switch-row"><input type="checkbox" name="${name}" ${on ? "checked" : ""}><span class="switch"></span><span class="switch-text"><b>${esc(label)}</b>${help ? `<span class="muted small">${esc(help)}</span>` : ""}</span></label>`;
+
+async function pageSettings(tab = "look") {
+  if (!isAdmin()) { location.hash = "#/"; return; }
+  if (!SETTINGS_TABS.some(([k]) => k === tab)) tab = "look";
+  const st = await api("GET", "/settings");
+  await shell("settings", `<div class="page-head"><h1>Admin settings</h1></div>
+    <div class="tabs">${SETTINGS_TABS.map(([k, l]) => `<a href="#/settings/${k}" class="${k === tab ? "active" : ""}">${l}</a>`).join("")}</div><div id="tab"></div>`);
+  $("#crumb").textContent = "Admin settings";
+  await { look: setLook, limits: setLimits, types: setTypes, servers: setServers, links: setLinks, https: setHttps, about: setAbout }[tab](st);
+}
+const saveSettings = (body, msg = "Saved") => run(() => api("PUT", "/settings", body), msg);
+
+function setLook(st) {
+  const custom = !ACCENTS.some(([c]) => c === st.accent);
+  $("#tab").innerHTML = `<form id="look"><div class="grid-2">
+    <div class="card"><h2>Name and icon</h2>
+      <div class="icon-edit"><img src="${brandIcon()}" alt="" id="ic-now"><div><label class="btn" style="margin:0">Pick a picture<input type="file" id="ic-up" accept="image/png,image/jpeg,image/webp,image/gif" hidden></label>${st.icon ? ` <button type="button" class="btn-quiet" id="ic-rm">Use the normal one</button>` : ""}<p class="muted small" style="margin:8px 0 0">PNG, JPG, WebP or GIF. A square one looks best. It's in the menu, on the sign-in page and in the browser tab.</p></div></div>
+      ${field("panel_name", "Panel name", "", st.panel_name, 'maxlength="40" required')}</div>
+    <div class="card"><h2>Colours</h2>
+      <div class="themes">${st.themes.map((t) => `<button type="button" class="theme ${t === st.theme ? "on" : ""}" data-t="${t}"><span class="theme-pic" data-theme="${t === "auto" ? "midnight" : t}">${t === "auto" ? `<i data-theme="light"></i>` : ""}<em></em><em></em><u></u></span>${THEME_NAMES[t] || esc(t)}</button>`).join("")}</div>
+      <span class="muted small">Colour of buttons and links</span>
+      <div class="row" id="swatches" style="margin:8px 0 16px">${ACCENTS.map(([c, n]) => `<button type="button" class="swatch ${c === st.accent ? "on" : ""}" data-c="${c}" title="${n}" aria-label="${n}" style="background:${c}"></button>`).join("")}
+        <label class="swatch-custom"><input type="color" id="acc-own" value="${custom ? esc(st.accent) : "#f0803c"}"> Your own</label></div>
+      <div class="muted small" style="margin-bottom:6px">Corners</div><div class="seg" id="corners">${[["round", "Round"], ["soft", "A little"], ["square", "Square"]].map(([k, l]) => `<button type="button" class="${k === st.corners ? "on" : ""}" data-k="${k}">${l}</button>`).join("")}</div></div></div>
+    <div class="card"><h2>Texts</h2><div class="form-grid">
+      ${field("announcement", "Announcement", "- a line at the top of every page. Empty shows none.", st.announcement, 'maxlength="500"')}
+      ${field("login_message", "Sign-in message", "- shown on the sign-in page", st.login_message, 'maxlength="1000"')}
+      ${field("footer_text", "Bottom text", "- shown above the website link", st.footer_text, 'maxlength="300"')}</div>
+      <details class="more" ${st.custom_css ? "open" : ""}><summary>Your own CSS</summary><p class="muted small">Change anything about how the panel looks. If something goes wrong, open the panel's address with <span class="mono">#/settings/look</span> and empty this box, or type <span class="mono">sudo rusty-panel-pro reset-look</span> on the computer.</p>
+      <textarea name="custom_css" class="mono" rows="8" spellcheck="false" placeholder=".s-card { border-width: 2px; }">${esc(st.custom_css)}</textarea></details></div>
+    <div class="save-bar"><button class="btn-primary">Save the look</button><span class="muted small">Everyone who uses the panel sees it.</span></div></form>`;
+  const f = $("#look"); let { accent, theme, corners } = st;
+  const show = () => applyLook({ theme, accent, corners });
+  const pickOne = (sel, b) => $$(sel).forEach((x) => x.classList.toggle("on", x === b));
+  $$(".theme").forEach((b) => (b.onclick = () => { theme = b.dataset.t; pickOne(".theme", b); show(); }));
+  $$(".swatch").forEach((b) => (b.onclick = () => { accent = b.dataset.c; pickOne(".swatch", b); show(); }));
+  $("#acc-own").oninput = (e) => { accent = e.target.value; pickOne(".swatch", null); show(); };
+  $$("#corners button").forEach((b) => (b.onclick = () => { corners = b.dataset.k; pickOne("#corners button", b); show(); }));
+  $("#ic-up").onchange = async (e) => {
+    const fd = new FormData(); fd.append("file", e.target.files[0]);
+    if (await run(() => api("POST", "/branding/icon", fd), "New icon saved")) { await loadLook(); pageSettings("look"); }
+  };
+  if ($("#ic-rm")) $("#ic-rm").onclick = async () => { if (await run(() => api("DELETE", "/branding/icon"), "The normal icon is back")) { await loadLook(); pageSettings("look"); } };
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    if (await saveSettings({ panel_name: f.panel_name.value, theme, accent, corners, announcement: f.announcement.value, login_message: f.login_message.value, footer_text: f.footer_text.value, custom_css: f.custom_css.value }, "Look saved")) { await loadLook(); pageSettings("look"); }
+  };
+}
+
+function setLimits(st) {
+  $("#tab").innerHTML = `<form id="lim"><div class="card"><h2>What each user gets</h2><p class="muted small">These are the normal limits. You can give one user more or less in Users. Admins have no limits.</p>
+      ${switchRow("user_create", st.user_create, "Users can make their own servers", "When it's off, only admins make servers and give them to users.")}
+      <div class="form-grid">${field("max_servers", "Servers", "at most", st.max_servers, 'type="number" min="0" max="10000"')}
+        ${field("max_memory_mb", "Memory", "in MB, for all of a user's servers together", st.max_memory_mb, 'type="number" min="0"')}
+        ${field("max_cpu", "Processor", "in %, for all together. 100 is one core.", st.max_cpu, 'type="number" min="0"')}</div>
+      <div class="form-grid">${field("p0", "Ports from", "- the numbers users' servers can use", st.user_ports[0], 'type="number" min="1024" max="65535"')}${field("p1", "Ports to", "", st.user_ports[1], 'type="number" min="1024" max="65535"')}</div></div>
+    <div class="card"><h2>Renewing</h2><p class="muted small">A user presses Renew to keep their server. This frees the memory of servers nobody uses any more. Admins' own servers never have to be renewed.</p>
+      ${field("renew_days", "Renew every", "days. 0 turns renewing off.", st.renew_days, 'type="number" min="0" max="3650"')}
+      <p style="margin:4px 0 8px"><b>When a server isn't renewed in time</b></p>
+      <div class="choice"><label><input type="radio" name="act" value="keep" ${st.expired_action === "keep" ? "checked" : ""}><div><b>Stop it and keep its files</b><span class="muted small">It can be renewed and started again later</span></div></label>
+        <label><input type="radio" name="act" value="delete" ${st.expired_action === "delete" ? "checked" : ""}><div><b>Stop it, then delete it</b><span class="muted small">Its files and backups are gone for good</span></div></label></div>
+      <div id="l-del"><div class="note warn small"><b>Deleted servers can't be brought back.</b> Users see the day their server will be deleted. Servers that are stopped already get the full time from the moment you save.</div>
+        ${field("delete_after_days", "Delete it after", "days without a renewal", st.delete_after_days, 'type="number" min="0" max="3650"')}</div></div>
+    <div class="save-bar"><button class="btn-primary">Save</button></div></form>`;
+  const f = $("#lim");
+  const del = () => ($("#l-del").style.display = f.act.value === "delete" ? "" : "none");
+  $$("[name=act]", f).forEach((r) => (r.onchange = del)); del();
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const n = (k) => Number(f[k].value) || 0;
+    if (f.act.value === "delete" && st.expired_action !== "delete" && !(await confirmBox("Delete servers that aren't renewed?", `A user's server is stopped when its time is up. ${n("delete_after_days")} days later the panel deletes it with its files and backups, and nobody can bring it back.`, "Yes, delete them"))) return;
+    if (await saveSettings({ user_create: f.user_create.checked, max_servers: n("max_servers"), max_memory_mb: n("max_memory_mb"), max_cpu: n("max_cpu"), user_ports: [n("p0"), n("p1")], renew_days: n("renew_days"), expired_action: f.act.value, delete_after_days: n("delete_after_days") })) pageSettings("limits");
+  };
+}
+
+async function setTypes() {
+  const [fl, g] = await Promise.all([api("GET", "/flavors"), api("GET", "/games")]);
+  let hidden = new Set(fl.hidden);
+  const row = (x, icon) => `<label class="type-row">${icon}<div><b>${esc(x.label)}</b><span class="muted small">${esc(x.group || x.note || "")}</span></div><span class="switch-row"><input type="checkbox" data-type="${esc(x.id)}" ${hidden.has(x.id) ? "" : "checked"}><span class="switch"></span></span></label>`;
+  $("#tab").innerHTML = `<div class="card"><h2>Bots</h2>${switchRow("bots", fl.bots_enabled, "Bots can be made on this panel", "Turn it off to take bots away. Bots that exist already keep working.")}
+      <div class="types ${fl.bots_enabled ? "" : "off"}" id="t-bots">${fl.bot.map((x) => row(x, botIcon)).join("")}</div></div>
+    <div class="card"><div class="card-head"><h2>Games</h2><a class="btn btn-sm" href="#/extensions">${ico("plus")} Add a game</a></div>
+      ${g.games.length ? `<div class="types">${g.games.map((x) => `<div class="type-row"><img class="kind-ico" src="/api/games/${esc(x.id)}/icon" alt="" data-ph="${esc(x.name)}"><div><b>${esc(x.name)}</b><span class="muted small">Version ${esc(x.version)}${x.servers ? `, ${x.servers} ${x.servers === 1 ? "server" : "servers"}` : ""}</span></div><button class="btn-sm btn-quiet" data-grm="${esc(x.id)}" data-name="${esc(x.name)}">Delete</button></div>`).join("")}</div>` : `<p class="muted small">None yet. Rust and Palworld are ready to add.</p>`}</div>
+    <div class="card"><h2>Minecraft Java</h2><div class="types">${fl.java.map((x) => row(x, cube(isProxy({ flavor: x.id }) ? "proxy" : x.id === "custom" ? "custom" : "java"))).join("")}</div></div>
+    <div class="card"><h2>Minecraft Bedrock</h2><div class="types">${fl.bedrock.map((x) => row(x, cube(isProxy({ flavor: x.id }) ? "proxy" : "bedrock"))).join("")}</div></div>
+    <p class="muted small">A type you switch off can't be picked for new servers. Servers that use it already keep working.</p>`;
+  $("[name=bots]").onchange = async (e) => { const on = e.target.checked; if (await run(() => api("PUT", "/types", { bots_enabled: on }), on ? "Bots are on" : "Bots are off")) $("#t-bots").classList.toggle("off", !on); };
+  $$("[data-type]").forEach((c) => (c.onchange = async () => {
+    c.checked ? hidden.delete(c.dataset.type) : hidden.add(c.dataset.type);
+    const r = await run(() => api("PUT", "/types", { hidden: [...hidden] }), "Saved");
+    if (r) hidden = new Set(r.hidden); else c.checked = !c.checked;
+  }));
+  bindGameRemove(() => pageSettings("types"));
+}
+
+function setServers(st) {
+  $("#tab").innerHTML = `<div class="card"><h2>New servers and backups</h2><form id="srv"><div class="form-grid">
+      ${field("default_memory_mb", "Memory for a new server", "in MB", st.default_memory_mb, 'type="number" min="512" step="256"')}
+      ${field("max_backups", "Backups to keep per server", "- 0 keeps all", st.max_backups, 'type="number" min="0" max="1000"')}</div>
+      <button class="btn-primary">Save</button> <span class="muted small">When a new backup goes over the number, the oldest one is deleted.</span></form></div>
+    <div class="card"><div class="card-head"><h2>Bedrock add-on catalog</h2><div class="row"><button class="btn-sm" id="c-add">Add an add-on</button><button class="btn-primary btn-sm" id="c-save">Save</button></div></div>
+      <p class="muted small">Each one is a public GitHub repo. Installing it from a server's store downloads the .mcaddon or .mcpack from the repo's newest release.</p>
+      <div class="table-wrap"><table><thead><tr><th>Name</th><th>Description</th><th>GitHub repo (owner/repo)</th><th></th></tr></thead><tbody id="cat">${st.bedrock_catalog.map(catRow).join("")}</tbody></table></div></div>`;
+  $("#srv").onsubmit = (e) => { e.preventDefault(); const f = e.target; saveSettings({ default_memory_mb: Number(f.default_memory_mb.value), max_backups: Number(f.max_backups.value) }); };
+  const bind = () => $$("[data-crm]").forEach((b) => (b.onclick = () => b.closest("tr").remove()));
+  bind();
+  $("#c-add").onclick = () => { $("#cat").insertAdjacentHTML("beforeend", catRow({ name: "", description: "", repo: "" })); bind(); };
+  $("#c-save").onclick = () => saveSettings({ bedrock_catalog: $$("#cat tr").map((tr) => ({ name: $(".n", tr).value.trim(), description: $(".d", tr).value.trim(), repo: $(".r", tr).value.trim() })).filter((c) => c.name || c.repo) });
+}
+const catRow = (c) => `<tr><td><input class="n" value="${esc(c.name)}"></td><td><input class="d" value="${esc(c.description)}"></td><td><input class="r mono" value="${esc(c.repo)}" placeholder="owner/repo"></td><td class="actions"><button class="btn-sm" data-crm aria-label="Remove">&times;</button></td></tr>`;
+
+function setLinks(st) {
+  $("#tab").innerHTML = `<div class="card"><div class="card-head"><h2>Webhooks</h2><button class="btn-sm btn-primary" id="wh-new">${ico("plus")} Add webhook</button></div>
+      <p class="muted small">Get a message in Discord, or any app that takes webhooks, when a server starts, stops, crashes, makes a backup or a player joins.</p><div id="wh-list"></div></div>
+    <div class="card"><h2>CurseForge</h2><div class="note ${st.curseforge_key_set ? "" : "warn"} small">${st.curseforge_key_set ? (st.curseforge_key_from_env ? "Using your key from the CURSEFORGE_API_KEY setting." : "Using your own key. It's never shown again here.")
+        : st.curseforge_proxy ? `No key, so the panel uses the free public proxy at ${esc(st.curseforge_proxy)}. Someone else runs it: it's slow at busy times, it can stop working, and CurseForge may refuse downloads without a key.` : "No key and no proxy, so CurseForge is off in the store."}</div>
+      <p class="muted small">For full use, add your own free key: sign in at <a href="https://console.curseforge.com/" target="_blank" rel="noopener">console.curseforge.com</a>, open <b>API keys</b> and copy your key.</p>
+      <form class="row" id="cf"><input name="key" type="password" autocomplete="off" placeholder="Paste your CurseForge API key" class="grow" style="width:auto"><button class="btn-primary">Save key</button>${st.curseforge_key_set && !st.curseforge_key_from_env ? `<button type="button" class="btn-red" id="cf-rm">Remove key</button>` : ""}</form>
+      <form class="row" id="cfp" style="margin-top:12px"><label style="margin:0;flex:1"><span>Proxy used without a key (empty turns it off)</span><input name="proxy" value="${esc(st.curseforge_proxy)}" placeholder="${esc(st.curseforge_proxy_default)}"></label><button style="align-self:flex-end">Save proxy</button></form></div>`;
+  drawWebhooks();
+  $("#wh-new").onclick = () => webhookModal(null);
+  $("#cf").onsubmit = async (e) => { e.preventDefault(); const key = e.target.key.value.trim(); if (!key) return toast("Paste the key first", true); if (await saveSettings({ curseforge_api_key: key }, "CurseForge key saved")) pageSettings("links"); };
+  $("#cfp").onsubmit = async (e) => { e.preventDefault(); if (await saveSettings({ curseforge_proxy: e.target.proxy.value }, "Proxy saved")) pageSettings("links"); };
+  if ($("#cf-rm")) $("#cf-rm").onclick = async () => { if ((await confirmBox("Remove the CurseForge key?", "Without a key, CurseForge goes back to the public proxy.", "Remove")) && (await saveSettings({ curseforge_api_key: "" }, "Key removed"))) pageSettings("links"); };
+}
+
+async function setHttps() {
+  const h = await api("GET", "/https").catch(() => ({ enabled: false }));
+  $("#tab").innerHTML = `<div class="card"><h2>HTTPS</h2>${h.enabled
+    ? `<div class="note small">The panel uses HTTPS with ${h.kind === "self-signed" ? `a certificate it made itself, for ${esc((h.names || []).join(", "))}. Browsers warn about it the first time: choose <b>Advanced</b>, then <b>Continue</b>.` : "your own certificate."}</div>
+      ${h.from_env ? `<p class="muted small">The certificate comes from the RPP_TLS_CERT and RPP_TLS_KEY settings.</p>` : `<p class="muted small">To use your own certificate, for example from Let's Encrypt, pick its PEM files. It's used straight away.</p>
+      <form class="row" id="tls"><label style="margin:0"><span>Certificate (fullchain.pem)</span><input type="file" name="cert" accept=".pem,.crt,.cer"></label><label style="margin:0"><span>Private key (privkey.pem)</span><input type="file" name="key" accept=".pem,.key"></label>
+        <button class="btn-primary" style="align-self:flex-end">Use my certificate</button>${h.kind !== "self-signed" ? `<button type="button" id="tls-reset" style="align-self:flex-end">Go back to the panel's own</button>` : ""}</form>`}`
+    : `<div class="note warn small">HTTPS is off${h.wanted ? " because the certificate couldn't be loaded. The panel's log says why: <span class=\"mono\">sudo journalctl -u rusty-panel-pro</span>." : ". Passwords go over your network without a lock. To turn it on, take RPP_HTTPS=0 out of <span class=\"mono\">/etc/rusty-panel-pro.env</span> and restart the panel."}</div>`}</div>`;
+  if ($("#tls")) $("#tls").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    if (!f.cert.files[0] || !f.key.files[0]) return toast("Pick both the certificate and the key", true);
+    const fd = new FormData(); fd.append("cert", f.cert.files[0]); fd.append("key", f.key.files[0]);
+    if (await run(() => api("POST", "/https", fd), "Certificate saved. Reload the page to use it.")) pageSettings("https");
+  };
+  if ($("#tls-reset")) $("#tls-reset").onclick = async () => {
+    if ((await confirmBox("Go back to the panel's own certificate?", "Browsers will show a warning again the first time.", "Go back", false)) && (await run(() => api("POST", "/https/reset"), "Done"))) pageSettings("https");
+  };
+}
+
+async function setAbout() {
+  const sys = state.sys || {}, d = sys.docker || {};
+  const draw = (v) => {
+    $("#tab").innerHTML = (v ? aboutCard(v) : "") + `<div class="card"><h2>This computer</h2><div class="kv"><div><span>Processor</span>${esc(sys.arch)}, ${d.cpus || "?"} cores</div><div><span>Memory</span>${fmtBytes(sys.memory_total)}</div><div><span>Docker</span>${esc(d.version || "Not answering")}</div>
+      <div><span>Limits it can hold</span>${d.memory_limit && d.cpu_limit ? "Memory and processor" : d.version ? "Not all, see Servers" : "-"}</div></div></div>`;
+    if ($("#check-update")) $("#check-update").onclick = async () => { $("#check-update").disabled = true; draw(await loadVersion(true)); if ($("#side-foot")) $("#side-foot").innerHTML = footHtml(); };
+  };
+  draw(await loadVersion());
+}
+function aboutCard(v) {
+  const when = v.checked_at ? new Date(Number(v.checked_at) * 1000).toLocaleString() : "";
+  const status = !v.checking ? `<span class="muted">Update checks are off (RPP_UPDATE_CHECK=off).</span>` : v.error ? `<span class="muted">Couldn't check for a newer version: ${esc(v.error)}.</span>` : v.update_available ? `<span class="tag">New</span> Version <b>${esc(v.latest)}</b> is out${v.latest_date ? `, from ${esc(v.latest_date)}` : ""}.` : "You have the newest version.";
+  return `<div class="card" id="about"><div class="card-head"><h2>Rusty Panel Pro <span class="beta">Beta</span></h2><button class="btn-sm" id="check-update">Check for updates</button></div>
+    <div class="about-grid"><div><span class="muted small">This version</span><div class="big mono">${esc(v.current)}</div></div><div><span class="muted small">Newest version</span><div class="big mono">${esc(v.latest || "?")}</div></div><div><span class="muted small">Last checked</span><div>${esc(when || "Not yet")}</div></div></div>
+    <p style="margin:14px 0 6px">${status}</p>${v.notes ? `<p class="muted small" style="margin:0 0 10px">${esc(v.notes)}</p>` : ""}
+    ${v.update_available ? `<div class="note small">To update, type this on the computer that runs the panel. Your servers keep running.<pre class="mono">sudo rusty-panel-pro update</pre></div>` : ""}
+    <p class="muted small" style="margin:12px 0 0">This is a beta: things can still change or break, so keep backups. ${esc(v.copyright)}. Free and open source under the ${esc(v.license)} (GPLv3), with no warranty.${v.source ? ` <a href="${esc(v.source)}" target="_blank" rel="noopener">Source code on GitHub</a>.` : ""}</p></div>`;
+}
+
+// ---------- games and extensions ----------
+function bindGameRemove(after) {
+  $$("[data-grm]").forEach((b) => (b.onclick = async () => {
+    if ((await confirmBox(`Delete ${b.dataset.name}?`, "It can't be picked for new servers any more. You can add it again later.", "Delete")) && (await run(() => api("DELETE", "/games/" + b.dataset.grm), "Deleted"))) after();
+  }));
+}
+
+async function pageExtensions(tab) {
+  if (!isAdmin()) { location.hash = "#/"; return; }
+  clearPage();
+  tab = tab || sessionStorage.getItem("extTab") || "games";
+  sessionStorage.setItem("extTab", tab);
+  const tabs = [["games", "Games"], ["panel", "Panel extensions"]];
+  await shell("extensions", `<div class="page-head"><div><h1>Games and extensions</h1><div class="muted">${tab === "games" ? "Minecraft is built in. Every other game is an extension from GitHub." : "Small programs that add something to the panel itself."}</div></div>
+      <div class="row"><label class="btn" style="margin:0">Add a .zip<input type="file" id="x-up" accept=".zip" hidden></label>${tab === "games" ? `<button id="g-new">Make a game</button>` : ""}</div></div>
+    <div class="subtabs">${tabs.map(([k, l]) => `<button class="${k === tab ? "on" : ""}" data-x="${k}">${l}</button>`).join("")}</div>
+    <div class="card"><h2>On this panel</h2><div id="x-list"></div></div>
+    <div class="card"><div class="card-head"><h2>Get more from GitHub</h2><div class="row"><button class="btn-sm" id="st-again">Refresh</button><button class="btn-sm" id="st-repos">Other repos</button></div></div><div id="st-list"><div class="muted small">Looking on GitHub...</div></div></div>
+    ${tab === "panel" ? `<div class="card"><div class="card-head"><h2>Make your own</h2><a class="btn btn-sm" href="/api/extensions/example" download>Download the example</a></div>
+      <p class="muted small" style="margin:0">An extension is a .zip with some JavaScript in it. The example says hello to players and counts their visits. GUIDE.md inside explains everything an extension can use.</p></div>` : ""}`);
+  $("#crumb").textContent = "Games and extensions";
+  $$("[data-x]").forEach((b) => (b.onclick = () => pageExtensions(b.dataset.x)));
+  $("#x-up").onchange = async (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    const fd = new FormData(); fd.append("file", file, file.name); e.target.value = "";
+    const r = await run(() => api("POST", tab === "games" ? "/games/upload" : "/extensions/review", fd));
+    if (r && tab === "games") { toast(`${r.name} is ready to use`); pageExtensions("games"); } else if (r && r.game) { toast(`${r.game.name} is ready to use`); pageExtensions("games"); } else if (r) extReview(r);
+  };
+  if ($("#g-new")) $("#g-new").onclick = () => gameEditor();
+  $("#st-again").onclick = () => drawStore(tab, true);
+  $("#st-repos").onclick = () => storeRepos(tab);
+  if (tab === "games") await drawGames(); else { await drawExtensions(); every(4000, () => { if (!$("#modal-root").innerHTML) drawExtensions().catch(() => {}); }); }
+  drawStore(tab).catch((e) => { const b = $("#st-list"); if (b) b.innerHTML = `<div class="note warn small">${esc(e.message)}</div>`; });
+}
+
+const archText = (a) => (a.length === 1 ? (a[0] === "x64" ? "x64 computers only" : "ARM computers only") : "");
+async function drawGames() {
+  const { games, arch } = await api("GET", "/games"), box = $("#x-list");
+  box.innerHTML = games.length ? `<div class="addon-list">${games.map((x) => `<div class="addon-row x-row"><img class="addon-icon smooth" src="/api/games/${esc(x.id)}/icon" alt="" data-ph="${esc(x.name)}"><div class="addon-main"><div class="addon-name">${esc(x.name)} <span class="muted small">${esc(x.version)}${x.author ? " by " + esc(x.author) : ""}</span>${x.runs_here ? "" : ` <span class="tag x-risky">Doesn't run here (${esc(arch)})</span>`}</div>
+      <div class="addon-desc wrap">${esc(x.description)}</div><div class="muted small">${gb(x.memory.min_mb)} of memory or more${archText(x.arch) ? ", " + archText(x.arch) : ""}${x.servers ? `, ${x.servers} ${x.servers === 1 ? "server uses" : "servers use"} it` : ""}</div></div>
+      <div class="row">${x.runs_here ? `<button class="btn-sm btn-primary" data-gnew="${esc(x.id)}">New server</button>` : ""}<button class="btn-sm" data-gedit="${esc(x.id)}">Change</button><a class="btn btn-sm" href="/api/games/${esc(x.id)}/export" download>Export</a><button class="btn-sm btn-quiet" data-grm="${esc(x.id)}" data-name="${esc(x.name)}">Delete</button></div></div>`).join("")}</div>`
+    : `<div class="empty">No games yet. Add Rust or Palworld from the list below.</div>`;
+  $$("[data-gnew]").forEach((b) => (b.onclick = () => newServer("game:" + b.dataset.gnew)));
+  $$("[data-gedit]").forEach((b) => (b.onclick = async () => { const g = await run(() => api("GET", "/games/" + b.dataset.gedit)); if (g) gameEditor(g, b.dataset.gedit); }));
+  bindGameRemove(() => pageExtensions("games"));
+}
+
+async function drawStore(tab, fresh = false) {
+  const { sources } = await api("GET", "/store" + (fresh ? "?fresh=true" : "")), box = $("#st-list");
+  if (!box) return;
+  const kind = tab === "games" ? "game" : "panel";
+  box.innerHTML = sources.map((s) => {
+    const list = s.extensions.filter((x) => x.kind === kind);
+    return `${sources.length > 1 ? `<h3 class="repo mono">${esc(s.repo)}${s.own ? "" : ` <span class="tag x-risky">Someone else's</span>`}</h3>` : ""}${s.error ? `<div class="note warn small">Couldn't read the list on GitHub: ${esc(s.error)}</div>` : ""}
+      ${list.length ? `<div class="addon-list">${list.map((x) => `<div class="addon-row x-row">${phIcon(x.name, "addon-icon ph")}<div class="addon-main"><div class="addon-name">${esc(x.name)} <span class="muted small">${esc(x.version)}${x.author ? " by " + esc(x.author) : ""}</span></div><div class="addon-desc wrap">${esc(x.description)}</div>
+        ${x.note ? `<div class="muted small">${esc(x.note)}</div>` : ""}<div class="muted small">${fmtBytes(x.size)}${archText(x.arch) ? ", " + archText(x.arch) : ""}</div></div>
+        ${!x.runs_here ? `<span class="muted small">Not for this processor</span>` : x.installed && !x.update ? `<span class="tag">Added</span>` : `<button class="btn-primary" data-get="${esc(s.repo)}" data-id="${esc(x.id)}">${x.update ? `Update to ${esc(x.version)}` : `${ico("down")} Add`}</button>`}</div>`).join("")}</div>` : s.error ? "" : `<div class="empty">Nothing here yet.</div>`}`;
+  }).join("");
+  $$("[data-get]", box).forEach((b) => (b.onclick = async () => {
+    b.disabled = true; b.textContent = "Downloading...";
+    const own = sources.find((s) => s.repo === b.dataset.get).own;
+    const go = own || kind === "panel" || (await confirmBox("Add a game from someone else?", `This game comes from ${b.dataset.get}, not from the maker of the panel. Its programs run in the game's own container and can't reach the panel or other servers, but only add what you trust.`, "Add it", false));
+    const r = go && (await run(() => api("POST", "/store/install", { repo: b.dataset.get, id: b.dataset.id, kind })));
+    if (r && r.game) { toast(`${r.game.name} is ready to use`); pageExtensions(tab); } else if (r) extReview(r); else drawStore(tab);
+  }));
+}
+
+async function storeRepos(tab) {
+  const st = await api("GET", "/settings");
+  const m = modal(`<h2>Other GitHub repos</h2><p class="muted small">Other people can offer games and extensions in their own public repo. Write one per line, like <span class="mono">owner/repo</span>. Only add people you trust.</p>
+    <form id="sr"><textarea name="r" rows="5" class="mono" placeholder="someone/their-games">${esc(st.stores.join("\n"))}</textarea><div class="modal-foot"><button type="button" data-close>Cancel</button><button class="btn-primary">Save</button></div></form>`);
+  $("#sr", m).onsubmit = async (e) => { e.preventDefault(); if (await run(() => api("PUT", "/store/repos", { repos: e.target.r.value.split("\n") }), "Saved")) { closeModal(); drawStore(tab, true).catch((x) => toast(x.message, true)); } };
+}
+
+const GAME_START = {
+  game: { id: "my-game", name: "My game", version: "1.0.0", author: "", description: "", image: "debian:trixie-slim", arch: ["x64", "arm64"], memory: { min_mb: 512, recommended_mb: 2048 },
+    ports: [{ id: "game", name: "Game", protocol: "udp", port: 7777 }], settings: [{ name: "SERVER_NAME", label: "Server name", default: "My server" }], ready: "Server started", stop: "stop", console: { type: "typed" } },
+  install: "#!/bin/sh\n# Runs once, and again when you press Update. The server's folder is /data.\nset -e\ncd /data\necho \"Put the download of the game here\"\n",
+  start: "#!/bin/sh\n# Starts the server. The settings, PORT and MEMORY_MB are variables.\ncd /data\nexec ./server -port \"$PORT\" -name \"$SERVER_NAME\"\n",
+};
+function gameEditor(g = GAME_START, from = "") {
+  const m = modal(`<h2>${from ? "Change " + esc(g.game.name) : "Make a game"}</h2>
+    <p class="muted small">A game is three texts: what it is, how to get it, and how to start it. The guide is <a href="https://github.com/ayoubjardak-stack/rusty-panel-pro/blob/main/docs/GAMES.md" target="_blank" rel="noopener">docs/GAMES.md</a>. The scripts run inside the server's own container, never on the computer itself.</p>
+    <form id="ge"><label><span><b>game.json</b> &nbsp;- its name, ports, memory, settings and console</span><textarea name="game" rows="14" class="mono" spellcheck="false">${esc(JSON.stringify(g.game, null, 2))}</textarea></label>
+      <label><span><b>install.sh</b> &nbsp;- gets the game</span><textarea name="install" rows="7" class="mono" spellcheck="false">${esc(g.install)}</textarea></label>
+      <label><span><b>start.sh</b> &nbsp;- starts it</span><textarea name="start" rows="7" class="mono" spellcheck="false">${esc(g.start)}</textarea></label>
+      <div class="modal-foot"><button type="button" data-close>Cancel</button><button class="btn-primary">Save the game</button></div></form>`, { wide: true });
+  $("#ge", m).onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target; let game;
+    try { game = JSON.parse(f.game.value); } catch (x) { return toast("game.json has a typing mistake: " + x.message, true); }
+    if (await run(() => api("POST", "/games", { game, install: f.install.value, start: f.start.value, from }), "Game saved")) { closeModal(); pageExtensions("games"); }
+  };
+}
+
+// ---------- a game server's settings ----------
+async function tabGameConfig(s) {
+  const [d, r, owner] = await Promise.all([s.game_missing ? null : api("GET", `/servers/${s.id}/game`), room({ memory_mb: s.memory_mb, cpu: s.cpu_limit }), ownerField(s.owner)]);
+  const g = d && d.game;
+  $("#tab").innerHTML = `${g ? `<div class="card"><h2>${esc(g.name)} settings</h2><form id="gs"><div class="form-grid">${gameFields(g, (f) => d.values[f.name], true)[0]}
+        ${g.ports.slice(1).map((p) => field("p:" + p.id, `Port: ${p.name}`, p.protocol.toUpperCase(), d.ports[p.id], 'type="number" min="1024" max="65535"')).join("")}</div>${gameFields(g, (f) => d.values[f.name], true)[1]}
+      <button class="btn-primary">Save</button> <span class="muted small">Changes apply at the next start.</span></form></div>` : `<div class="note warn small">The game "${esc(s.flavor)}" isn't on this panel any more, so this server can't start. An admin can add it again in Games and extensions.</div>`}
+    ${commonConfig(s, r, owner, g ? `UDP and TCP, for ${g.name}` : "")}`;
+  if (g) $("#gs").onsubmit = async (e) => {
+    e.preventDefault();
+    const ports = Object.fromEntries(g.ports.slice(1).map((p) => [p.id, Number(e.target.elements["p:" + p.id].value)]));
+    if (await run(() => api("PUT", `/servers/${s.id}/game`, { values: gameValues(e.target, g), ports }), "Saved. Restart the server to use it.")) pageServer(s.id, "config");
+  };
+  bindCommon(s, r);
+}
+
+// The part of the settings that every kind of server has.
+function commonConfig(s, r, owner, portHelp, extra = "") {
+  const bot = s.edition === "bot", least = bot ? 64 : s.game ? s.game.memory.min_mb : 512;
+  return `<div class="card"><h2>${bot ? "Bot" : "Server"} settings</h2><form id="cfg">
+      <div class="form-grid">${field("name", "Name", "", s.name, 'maxlength="60" required')}${field("port", bot ? "Web page port" : "Port", bot ? "- only for a bot with a web page. It gets the number in the PORT variable." : portHelp, s.port || "", `type="number" min="1024" max="65535" ${bot ? 'placeholder="None"' : ""}`)}</div>
+      ${powerFields(r, s.memory_mb, s.cpu_limit, least)}
+      ${extra}${owner}
+      <details class="more"><summary>More options</summary>
+        ${field("more_ports", "More open ports", "- for plugins like a web map. Numbers with commas, 10 at most.", s.more_ports.join(", "), `class="mono" placeholder="8123"`)}
+        ${s.edition === "game" ? "" : field("exec_command", "Start command", "- leave empty to use the panel's own, shown in grey", s.exec_command, `placeholder="${esc(s.default_command || "")}" class="mono"`)}
+        ${field("stop_command", "Stop with", bot ? "- ^C sends Ctrl+C, which bots understand. Or a word that the bot reads." : "- typed in the console to stop it. ^C sends Ctrl+C.", s.stop_command, 'class="mono"')}
+        <div class="form-grid">
+          ${field("autostart_delay", "Wait before the auto start", "- in seconds", s.autostart_delay, 'type="number" min="0" max="3600"')}
+          ${field("shutdown_timeout", "Time to stop", "- seconds before it's ended by force", s.shutdown_timeout, 'type="number" min="5" max="3600"')}
+          ${field("ignored_exit_codes", "Exit codes that aren't a crash", "- with commas", s.ignored_exit_codes, 'class="mono"')}
+          ${bot ? "" : field("log_days", "Delete old logs after", "- days. 0 keeps them.", s.log_days, 'type="number" min="0" max="3650"')}</div></details>
+      ${switchRow("auto_start", s.auto_start, "Start it when the computer starts")}
+      ${switchRow("crash_detection", s.crash_detection, "Start it again when it crashes")}
+      ${bot ? "" : switchRow("count_players", s.count_players, "Count its players in the total")}
+      ${switchRow("show_on_status", s.show_on_status, "Show it on the public status page")}
+      <div class="row" style="margin-top:14px"><button class="btn-primary">Save</button><span class="muted small">Changes apply at the next start.</span></div></form></div>
+    ${mine(s) ? `<div class="card danger"><h2>Delete this ${bot ? "bot" : "server"}</h2><p class="muted small">${isAdmin() ? "Its files are deleted. Backups are kept unless you tick the box." : "Its files and backups are deleted. This can't be undone."}</p>
+      ${isAdmin() ? `<label class="check"><input type="checkbox" id="del-b"> <span>Also delete its backups</span></label>` : ""}<button class="btn-red" id="del">Delete ${esc(s.name)}</button></div>` : ""}`;
+}
+function bindCommon(s, r, more = () => ({})) {
+  const f = $("#cfg"), num = (n) => Number(f[n].value) || 0;
+  bindSlides(f, r);
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { name: f.elements.name.value, port: num("port"), memory_mb: num("memory_mb"), cpu_limit: num("cpu"), more_ports: f.more_ports.value.split(/[\s,]+/).filter(Boolean).map(Number), stop_command: f.stop_command.value, autostart_delay: num("autostart_delay"), shutdown_timeout: num("shutdown_timeout") || 60,
+      ignored_exit_codes: f.ignored_exit_codes.value, auto_start: f.auto_start.checked, crash_detection: f.crash_detection.checked, show_on_status: f.show_on_status.checked, ...more(f, num) };
+    if (body.more_ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) return toast("More open ports: write numbers with commas", true);
+    if (f.log_days) body.log_days = num("log_days");
+    if (f.count_players) body.count_players = f.count_players.checked;
+    if (f.exec_command) body.exec_command = f.exec_command.value;
+    if (f.owner) body.owner = f.owner.value;
+    if (await run(() => api("PUT", "/servers/" + s.id, body), "Saved")) pageServer(s.id, "config");
+  };
+  if ($("#del")) $("#del").onclick = async () => {
+    if (!(await confirmBox("Delete " + s.name + "?", "Everything in it is deleted. This can't be undone.", "Delete it"))) return;
+    if (await run(() => api("DELETE", `/servers/${s.id}?delete_backups=${$("#del-b") ? $("#del-b").checked : true}`), "Deleted")) location.hash = "#/dashboard";
+  };
+}

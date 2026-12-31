@@ -1,0 +1,50 @@
+{
+  "id": "palworld",
+  "name": "Palworld",
+  "version": "1.0.0",
+  "author": "Ayoub Jardak",
+  "description": "Catch Pals, build a base and explore together, by Pocketpair.",
+  "note": "It needs 16 GB of memory to run well. With 8 GB it starts, but it can crash after a while.",
+  "website": "https://www.pocketpair.jp/palworld",
+  "image": "cm2network/steamcmd:latest",
+  "arch": ["x64"],
+  "memory": { "min_mb": 8192, "recommended_mb": 16384 },
+  "ports": [
+    { "id": "game", "name": "Game", "protocol": "udp", "port": 8211 },
+    { "id": "query", "name": "Server list", "protocol": "udp", "port": 27015 },
+    { "id": "api", "name": "Console", "protocol": "tcp", "port": 8212, "private": true }
+  ],
+  "settings": [
+    { "name": "SERVER_NAME", "label": "Server name", "default": "A Palworld server", "required": true },
+    { "name": "SERVER_DESCRIPTION", "label": "Description", "default": "Made with Rusty Panel Pro" },
+    { "name": "SERVER_PASSWORD", "label": "Password to join", "kind": "secret", "help": "Leave it empty to let everyone in." },
+    { "name": "ADMIN_PASSWORD", "label": "Admin password", "kind": "secret", "random": true, "help": "Letters and numbers only. The panel uses it to send commands. In the game, /AdminPassword makes you an admin." },
+    { "name": "MAX_PLAYERS", "label": "Players at most", "kind": "number", "default": "32", "min": 1, "max": 32 },
+    { "name": "PUBLIC", "label": "Show it in the community server list", "kind": "switch", "default": "false" },
+    { "name": "PVP", "label": "Players can hurt each other", "kind": "switch", "default": "false" },
+    { "name": "DEATH_PENALTY", "label": "What you lose when you die", "kind": "choice", "default": "All", "choices": ["None", "Item", "ItemAndEquipment", "All"] },
+    { "name": "EXP_RATE", "label": "Experience, times", "default": "1.0", "help": "1.0 is normal, 2.0 is twice as much." },
+    { "name": "CATCH_RATE", "label": "Catching Pals, times", "default": "1.0" }
+  ],
+  "ready": "Running Palworld dedicated server on",
+  "stop": "shutdown 5 The server is stopping",
+  "stop_seconds": 90,
+  "console": {
+    "type": "http",
+    "port": "api",
+    "user": "admin",
+    "password": "ADMIN_PASSWORD",
+    "commands": [
+      { "name": "info", "method": "GET", "path": "/v1/api/info", "help": "About the server" },
+      { "name": "players", "method": "GET", "path": "/v1/api/players", "help": "Who is on, with their ids" },
+      { "name": "metrics", "method": "GET", "path": "/v1/api/metrics", "help": "How well it runs" },
+      { "name": "save", "path": "/v1/api/save", "help": "Save the world now" },
+      { "name": "announce", "path": "/v1/api/announce", "values": ["message"], "help": "Say something to everyone" },
+      { "name": "kick", "path": "/v1/api/kick", "values": ["userid", "message"], "help": "Take a player off the server" },
+      { "name": "ban", "path": "/v1/api/ban", "values": ["userid", "message"], "help": "Keep a player out" },
+      { "name": "unban", "path": "/v1/api/unban", "values": ["userid"], "help": "Let a player back in" },
+      { "name": "shutdown", "path": "/v1/api/shutdown", "values": ["waittime:number", "message"], "help": "Stop after some seconds" }
+    ],
+    "players": { "path": "/v1/api/players", "list": "players", "name": "name" }
+  }
+}

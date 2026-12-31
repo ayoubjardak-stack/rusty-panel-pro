@@ -1,0 +1,47 @@
+{
+  "extensions": [
+    {
+      "kind": "game",
+      "id": "palworld",
+      "name": "Palworld",
+      "version": "1.0.0",
+      "author": "Ayoub Jardak",
+      "description": "Catch Pals, build a base and explore together, by Pocketpair.",
+      "note": "It needs 16 GB of memory to run well. With 8 GB it starts, but it can crash after a while.",
+      "arch": [
+        "x64"
+      ],
+      "file": "palworld-1.0.0.zip",
+      "sha256": "5d5d226cfdb52b1e20691e7cf2367707f977b0273d52f5886ac5b544e5bb2f78",
+      "size": 15046
+    },
+    {
+      "kind": "game",
+      "id": "rust-game",
+      "name": "Rust",
+      "version": "1.0.0",
+      "author": "Ayoub Jardak",
+      "description": "The survival game by Facepunch: gather, build and raid.",
+      "note": "The download is about 15 GB, and a normal map needs 12 GB of memory. The first start makes the map, which takes a while.",
+      "arch": [
+        "x64"
+      ],
+      "file": "rust-game-1.0.0.zip",
+      "sha256": "1d86bebfd3d6c816712f2ff777f3ac6618b8736a18a0131ae198b094fb6398e4",
+      "size": 15438
+    },
+    {
+      "kind": "panel",
+      "id": "player-greeter",
+      "name": "Player Greeter",
+      "version": "1.0.0",
+      "author": "Example",
+      "description": "Says hello to players when they join, counts their visits, and shows a tip in the chat now and then.",
+      "note": "",
+      "arch": [],
+      "file": "player-greeter-1.0.0.zip",
+      "sha256": "fce87b12942e6c92c0b2b9ce56001ac009ff84fb2907eee3f9bbc6c5f205801e",
+      "size": 3185
+    }
+  ]
+}

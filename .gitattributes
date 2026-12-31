@@ -1,0 +1,9 @@
+# Scripts and starter bots that run in Linux must keep Linux line endings, even when checked out on Windows.
+*.sh text eol=lf
+*.py text eol=lf
+games/** text eol=lf
+games/**/*.png binary
+store/index.json text eol=lf
+store/*.zip binary
+src/starters/** text eol=lf
+*.tar.gz binary
