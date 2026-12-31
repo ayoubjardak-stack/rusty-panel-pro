@@ -834,12 +834,13 @@ pub async fn upload(State(st): State<AppState>, user: AuthUser, AxPath(id): AxPa
     let cfg = st.server(&id)?;
     let rt = st.manager.get(&cfg);
     let (edition, flavor) = (cfg.edition, cfg.flavor.clone());
+    let room = crate::disks::room(&st, &cfg)?;
     let names = st
         .jail(&cfg)
         .run(move |dir| async move {
             let staging = dir.join(".upload");
             let _ = std::fs::remove_dir_all(&staging);
-            let work = async { place(&dir, edition, &flavor, &crate::files::save_multipart(&staging, mp).await?) };
+            let work = async { place(&dir, edition, &flavor, &crate::files::save_multipart(&staging, mp, room).await?) };
             let out = work.await;
             let _ = std::fs::remove_dir_all(&staging);
             out

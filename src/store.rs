@@ -77,6 +77,9 @@ pub struct User {
     /// 100 is one processor core.
     #[serde(default)]
     pub max_cpu: Option<u32>,
+    /// Files and backups of all their servers together. 0 is no limit.
+    #[serde(default)]
+    pub max_disk_mb: Option<u32>,
     /// How often this user's servers must be renewed. Empty uses the panel's setting, 0 is never.
     #[serde(default)]
     pub renew_days: Option<u32>,
@@ -135,6 +138,9 @@ pub struct ServerConfig {
     /// The most processor it can use. 100 is one core, 0 is no limit.
     #[serde(default)]
     pub cpu: u32,
+    /// The most disk its files and backups can take together. 0 is no limit. See disks.rs.
+    #[serde(default)]
+    pub disk_mb: u32,
     /// The user it belongs to. Empty means the panel's admins; those have no limits or renewals.
     #[serde(default)]
     pub owner: String,
@@ -299,6 +305,7 @@ impl ServerConfig {
             port,
             memory_mb,
             cpu: 0,
+            disk_mb: 0,
             owner: String::new(),
             uid: 0,
             expires_at: None,
@@ -390,9 +397,26 @@ pub struct Settings {
     pub max_memory_mb: u32,
     #[serde(default = "default_max_cpu")]
     pub max_cpu: u32,
+    /// 0 is no limit, which is also what a panel from before there were disk limits keeps.
+    #[serde(default)]
+    pub max_disk_mb: u32,
+    /// The panel picks the limits above from what the computer has.
+    #[serde(default)]
+    pub limits_auto: bool,
+    /// With `limits_auto`: how many users share the computer.
+    #[serde(default = "default_auto_users")]
+    pub auto_users: u32,
+    /// What the computer was like when the limits were picked. They only change when it does.
+    #[serde(default)]
+    pub auto_for: String,
     /// Users' servers stop after this many days unless they press Renew. 0 turns this off.
     #[serde(default = "default_renew")]
     pub renew_days: u32,
+    /// The days go by the server's size instead: small, middle and big ones. 0 is never.
+    #[serde(default)]
+    pub renew_auto: bool,
+    #[serde(default = "default_renew_sizes")]
+    pub renew_sizes: [u32; 3],
     /// What happens to a server that wasn't renewed: "keep" (stop it, keep its files) or "delete".
     #[serde(default = "default_expired")]
     pub expired_action: String,
@@ -469,6 +493,12 @@ fn default_max_memory() -> u32 {
 fn default_max_cpu() -> u32 {
     200
 }
+fn default_auto_users() -> u32 {
+    4
+}
+fn default_renew_sizes() -> [u32; 3] {
+    [7, 3, 1]
+}
 fn default_renew() -> u32 {
     3
 }
@@ -514,7 +544,13 @@ impl Default for Settings {
             max_servers: default_max_servers(),
             max_memory_mb: default_max_memory(),
             max_cpu: default_max_cpu(),
+            max_disk_mb: 20 * 1024,
+            limits_auto: false,
+            auto_users: default_auto_users(),
+            auto_for: String::new(),
             renew_days: default_renew(),
+            renew_auto: false,
+            renew_sizes: default_renew_sizes(),
             expired_action: default_expired(),
             delete_after_days: default_delete_after(),
             delete_since: 0,
@@ -555,6 +591,18 @@ pub struct Data {
     /// server's leftovers can't end up in a new server's hands.
     #[serde(default)]
     pub next_user: u32,
+    /// What this computer has, for Auto limits and Auto renewal.
+    #[serde(default)]
+    pub computer: Computer,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq)]
+pub struct Computer {
+    pub memory_mb: u64,
+    pub cpus: u32,
+    pub disk_mb: u64,
+    /// What servers could take of the disk: what's free, and what they have already.
+    pub disk_room_mb: u64,
 }
 
 /// Linux users for servers start here: above the ranges that Linux systems hand out themselves.

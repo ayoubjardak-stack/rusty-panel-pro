@@ -382,6 +382,12 @@ pub fn start_setup(st: &AppState, cfg: ServerConfig, force: bool) {
     rt.set_status(Status::Installing);
     let st = st.clone();
     tokio::spawn(async move {
+        let say = rt.clone();
+        if let Err(e) = crate::disks::ready(&st, &cfg, move |l| say.push(l)).await {
+            rt.push(format!("[Panel] Setup stopped: {e}"));
+            rt.set_status(Status::Stopped);
+            return;
+        }
         match prepare(&st, &cfg, &rt, force).await {
             Ok(ready) => {
                 save_result(&st, &cfg.id, &ready);
@@ -488,7 +494,7 @@ pub async fn save_variables(State(st): State<AppState>, user: AuthUser, AxPath(i
 
 /// Put uploaded files in the bot's folder: the contents of a .zip, or the files themselves.
 /// Files that are already there and not in the upload stay.
-pub fn place_upload(files: &[PathBuf], dir: &Path) -> ApiResult<usize> {
+pub fn place_upload(files: &[PathBuf], dir: &Path, room: u64) -> ApiResult<usize> {
     let mut n = 0;
     for f in files {
         let is_zip = f.extension().map(|x| x.eq_ignore_ascii_case("zip")).unwrap_or(false);
@@ -498,7 +504,7 @@ pub fn place_upload(files: &[PathBuf], dir: &Path) -> ApiResult<usize> {
             continue;
         }
         let out = f.with_extension("unzipped");
-        std::fs::File::open(f).map_err(Into::into).and_then(|z| crate::backups::unzip_into(z, &out)).map_err(|e| AppError::bad(format!("That .zip couldn't be opened ({e})")))?;
+        std::fs::File::open(f).map_err(Into::into).and_then(|z| crate::backups::unzip_into(z, &out, room)).map_err(|e| AppError::bad(format!("That .zip couldn't be opened ({e})")))?;
         // A zip often holds one folder with everything in it.
         let top: Vec<PathBuf> = std::fs::read_dir(&out).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
         let root = if top.len() == 1 && top[0].is_dir() { top[0].clone() } else { out };
@@ -597,7 +603,7 @@ mod tests {
             w.write_all(t.as_bytes()).unwrap();
         }
         w.finish().unwrap();
-        assert_eq!(place_upload(std::slice::from_ref(&z), &bot).unwrap(), 2);
+        assert_eq!(place_upload(std::slice::from_ref(&z), &bot, u64::MAX).unwrap(), 2);
         assert!(bot.join("cogs/a.py").exists() && !bot.join(".venv").exists() && bot.join("data.db").exists());
         // A link that the bot made must not lead an upload out of its folder.
         #[cfg(unix)]
@@ -605,7 +611,7 @@ mod tests {
             std::os::unix::fs::symlink(d.path().join("not-there-yet.jar"), bot.join("evil.jar")).unwrap();
             let f = up.join("evil.jar");
             std::fs::write(&f, "x").unwrap();
-            assert!(place_upload(&[f], &bot).is_err());
+            assert!(place_upload(&[f], &bot, u64::MAX).is_err());
             assert!(!d.path().join("not-there-yet.jar").exists());
         }
     }

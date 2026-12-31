@@ -421,7 +421,7 @@ async function createBotModal(langs, examples) {
     const from = f.from.value;
     if (from === "upload" && !f.file.files.length) return toast("Pick your bot's files first", true);
     $("#cb-go", m).disabled = true;
-    const s = await run(() => api("POST", "/servers", { name: f.name.value, edition: "bot", flavor: f.lang.value, version: f.version.value, example: from === "example", memory_mb: Number(f.memory_mb.value), cpu: Number(f.cpu.value), owner: f.owner ? f.owner.value : "" }));
+    const s = await run(() => api("POST", "/servers", { name: f.name.value, edition: "bot", flavor: f.lang.value, version: f.version.value, example: from === "example", memory_mb: Number(f.memory_mb.value), cpu: Number(f.cpu.value), disk_mb: diskMb(f) || undefined, owner: f.owner ? f.owner.value : "" }));
     if (s && from === "upload") await run(() => uploadBot(s, f.file.files));
     $("#cb-go", m).disabled = false;
     if (s) { closeModal(); location.hash = `#/server/${s.id}`; }
@@ -528,6 +528,7 @@ async function pageServer(id, tab = "terminal") {
     $("#sv-stats").innerHTML = (bot ? "" : meter("Players", cur.players.length, cur.max_players, `${cur.players.length}${cur.max_players ? " of " + cur.max_players : ""}`))
       + meter("Processor", on ? cur.cpu : 0, top, `${on ? cur.cpu.toFixed(0) : 0}%${cur.cpu_limit ? ` of ${cur.cpu_limit}%` : ""}`)
       + meter("Memory", on ? cur.memory_used : 0, cur.memory_mb * 1048576, `${on ? fmtBytes(cur.memory_used) : "0"} of ${gb(cur.memory_mb)}`)
+      + (cur.disk ? meter("Disk", cur.disk.used, cur.disk.limit, `${fmtBytes(cur.disk.used)} of ${gb(cur.disk_limit)}`) : "")
       + `<div class="meter"><div class="meter-top"><span>Online for</span><b>${on ? esc(fmtUptime(cur.started_at)) : "-"}</b></div><div class="muted small">${on && cur.started_at ? "Since " + esc(fmtDate(cur.started_at)) : "Press Start to bring it online"}</div></div>`;
     return cur;
   };
@@ -705,7 +706,7 @@ async function tabFiles(s, path = "") {
   $("#f-newdir").onclick = async () => { const n = await promptBox("New folder", "Folder name"); if (n) { await run(() => api("POST", `/servers/${s.id}/files/mkdir`, { path: join(n) })); reload(); } };
   $("#f-newfile").onclick = async () => { const n = await promptBox("New file", "File name"); if (n) { await run(() => api("PUT", `/servers/${s.id}/files/content`, { path: join(n), content: "" })); reload(); } };
   const upload = async (files) => {
-    if (!files.length) return;
+    if (!files.length || !(await fitsDisk(s, files))) return;
     const fd = new FormData(); for (const f of files) fd.append("file", f, f.name);
     toast(`Uploading ${files.length} file(s)...`);
     await run(() => api("POST", `/servers/${s.id}/files/upload?path=${enc(path)}`, fd), "Uploaded"); reload();
@@ -883,6 +884,7 @@ async function tabAddons(s) {
   f.source.onchange = pickSource;
   f.kind.onchange = () => search();
   $("#a-up").onchange = async (e) => {
+    if (!(await fitsDisk(s, e.target.files))) return;
     const fd = new FormData(); for (const x of e.target.files) fd.append("file", x, x.name);
     const r = await run(() => api("POST", `/servers/${s.id}/addons/upload`, fd));
     if (r) { toast("Installed " + r.installed.join(", ") + ". " + (r.hint || "Restart the server to load it.")); showView("installed"); }
@@ -923,7 +925,7 @@ async function tabUpdate(s) {
     if (await run(() => api("POST", `/servers/${s.id}/reinstall`, { version: v }), "Installing. Watch the Terminal tab.")) location.hash = `#/server/${s.id}/terminal`;
   };
   if ($("#upd-file")) $("#upd-file").onchange = async (e) => {
-    const file = e.target.files[0]; if (!file) return;
+    const file = e.target.files[0]; if (!file || !(await fitsDisk(s, [file]))) return;
     const fd = new FormData(); fd.append("file", file, file.name);
     $("#upd-msg").textContent = "Uploading " + file.name + "...";
     const r = await run(() => api("POST", `/servers/${s.id}/install-upload`, fd), "Server files installed");
@@ -934,7 +936,7 @@ async function tabUpdate(s) {
 
 async function tabConfig(s) {
   const java = s.edition === "java";
-  const [{ properties: props }, r, owner] = await Promise.all([api("GET", `/servers/${s.id}/properties`), room({ memory_mb: s.memory_mb, cpu: s.cpu_limit }), ownerField(s.owner)]);
+  const [{ properties: props }, r, owner] = await Promise.all([api("GET", `/servers/${s.id}/properties`), roomFor(s), ownerField(s.owner)]);
   const usesProps = !["pumpkin", "velocity", "waterdogpe"].includes(s.flavor), runsJava = java && s.flavor !== "pumpkin";
   const extra = `<div class="form-grid">
       ${s.bedrock_port || ["crossplay", "pumpkin"].includes(s.flavor) ? field("bedrock_port", "Bedrock port", "UDP, for Bedrock players", s.bedrock_port, 'type="number" min="1024" max="65535"') : ""}
@@ -1021,7 +1023,7 @@ async function tabSetup(s) {
 }
 
 async function tabBotConfig(s) {
-  const [r, owner] = await Promise.all([room({ memory_mb: s.memory_mb, cpu: s.cpu_limit }), ownerField(s.owner)]);
+  const [r, owner] = await Promise.all([roomFor(s), ownerField(s.owner)]);
   const jar = s.flavor === "jar";
   const extra = `<div class="form-grid">${field("bot_main", "Main file", "- the file that starts. Leave it empty to let the panel find it.", s.bot_main, 'class="mono" placeholder="Found for you"')}
     ${jar ? `<label><span><b>Java version</b></span><select name="java_version"><option value="auto">Auto (Java ${s.java_auto})</option>${[25, 21, 17, 11, 8].map((v) => `<option value="${v}">Java ${v}</option>`).join("")}</select></label>${field("java_args", "Extra Java options", "", s.java_args, 'class="mono"')}` : ""}</div>`;

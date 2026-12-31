@@ -204,18 +204,21 @@ pub struct Limits {
     max_servers: Option<u32>,
     max_memory_mb: Option<u32>,
     max_cpu: Option<u32>,
+    #[serde(default)]
+    max_disk_mb: Option<u32>,
     renew_days: Option<u32>,
 }
 
 impl Limits {
     fn put(self, u: &mut User) -> ApiResult<()> {
         let over = |v: Option<u32>, max: u32| v.map(|n| n > max).unwrap_or(false);
-        if over(self.max_servers, 10_000) || over(self.max_memory_mb, crate::api::MAX_MEMORY) || over(self.max_cpu, 100_000) || over(self.renew_days, 3650) {
+        if over(self.max_servers, 10_000) || over(self.max_memory_mb, crate::api::MAX_MEMORY) || over(self.max_cpu, 100_000) || over(self.max_disk_mb, crate::disks::MOST_MB) || over(self.renew_days, 3650) {
             return Err(AppError::bad("That limit is too big"));
         }
         u.max_servers = self.max_servers;
         u.max_memory_mb = self.max_memory_mb;
         u.max_cpu = self.max_cpu;
+        u.max_disk_mb = self.max_disk_mb;
         u.renew_days = self.renew_days;
         Ok(())
     }
@@ -246,7 +249,7 @@ impl From<&User> for PublicUser {
             two_factor: u.totp_secret.is_some(),
             api_keys: u.api_keys.len(),
             disclaimer_needed: u.disclaimer < DISCLAIMER_VERSION,
-            limits: Limits { max_servers: u.max_servers, max_memory_mb: u.max_memory_mb, max_cpu: u.max_cpu, renew_days: u.renew_days },
+            limits: Limits { max_servers: u.max_servers, max_memory_mb: u.max_memory_mb, max_cpu: u.max_cpu, max_disk_mb: u.max_disk_mb, renew_days: u.renew_days },
             max: None,
             used: None,
         }
@@ -562,11 +565,12 @@ pub async fn update_user(
             l.put(target)?;
         }
         let target = target.clone();
-        // A shorter time between renewals counts from now.
+        // A new number of days counts from the next renewal.
         let (all, now) = (d.clone(), chrono::Utc::now().timestamp());
         for s in d.servers.iter_mut().filter(|s| s.owner == target.id) {
-            crate::limits::set_expiry(&all, s, now);
+            crate::limits::set_expiry(&all, s, None, now);
         }
+        crate::limits::give_disks(d);
         Ok(target)
     })??;
     if u.password.as_deref().map(|p| !p.is_empty()).unwrap_or(false) && result.id != user.0.id {

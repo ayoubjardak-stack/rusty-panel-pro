@@ -19,6 +19,8 @@ pub struct Jail {
     /// 0 when the panel isn't root (while developing): then only the folder is limited.
     pub uid: u32,
     pub dir: PathBuf,
+    /// Whose files, when it's a server's own folder. They can move to another disk (see disks.rs).
+    pub server: Option<String>,
 }
 
 /// System files that downloads need: name lookup, certificates and the curl program.
@@ -26,7 +28,7 @@ const NET: &[&str] = &["/usr", "/bin", "/lib", "/lib64", "/etc", "/run/systemd/r
 
 impl Jail {
     pub fn new(uid: u32, dir: PathBuf) -> Self {
-        Jail { uid, dir }
+        Jail { uid, dir, server: None }
     }
 
     /// Run async work in a new thread that is this server's user. Nothing in it can write the
@@ -37,7 +39,15 @@ impl Jail {
         F: FnOnce(PathBuf) -> Fut + Send + 'static,
         Fut: Future<Output = T>,
     {
-        let me = self.clone();
+        let mut me = self.clone();
+        // Kept until the work is done, also when nobody waits for its answer any more.
+        let hold = match &self.server {
+            Some(id) => Some(crate::disks::hold(id).await),
+            None => None,
+        };
+        if let (Some(id), Some(st)) = (&self.server, crate::STATE.get()) {
+            me.dir = crate::docker::full_path(&st.server_dir(id));
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("server-files".into())
@@ -49,6 +59,7 @@ impl Jail {
                     rt.shutdown_background();
                     Ok(out)
                 });
+                drop(hold);
                 let _ = tx.send(out);
             })
             .map_err(|e| e.to_string())?;

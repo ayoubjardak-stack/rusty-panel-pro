@@ -40,10 +40,47 @@ pub fn excluded(rel: &str, patterns: &[String]) -> bool {
     })
 }
 
+/// A file that can't get bigger than this, for servers whose disk Linux doesn't guard itself.
+struct UpTo {
+    file: std::fs::File,
+    room: u64,
+}
+
+impl Write for UpTo {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        // Going back to fill in a size counts twice, which is only a few bytes for each file.
+        let n = self.file.write(b)?;
+        self.room = self.room.checked_sub(n as u64).ok_or_else(|| std::io::Error::from_raw_os_error(libc::ENOSPC))?;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl std::io::Seek for UpTo {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+/// The real reason behind an error of the zip library, which only says "i/o error" itself.
+fn why(e: crate::store::anyhow_lite::Error) -> String {
+    let mut deepest: &dyn std::error::Error = e.as_ref();
+    while let Some(s) = deepest.source() {
+        deepest = s;
+    }
+    deepest.to_string()
+}
+
+fn is_full(e: &str) -> bool {
+    e.contains("os error 28") || e.contains("os error 122")
+}
+
 /// Zip a folder into an open file. The panel opens the file, and this runs as the server's user, who
 /// can't reach the backups folder itself.
-pub fn zip_dir(src: &Path, dest: std::fs::File, exclude: &[String], compress: bool) -> crate::store::anyhow_lite::Result<()> {
-    let mut zip = zip::ZipWriter::new(std::io::BufWriter::with_capacity(1024 * 1024, dest));
+pub fn zip_dir(src: &Path, dest: std::fs::File, exclude: &[String], compress: bool, room: u64) -> crate::store::anyhow_lite::Result<()> {
+    let mut zip = zip::ZipWriter::new(std::io::BufWriter::with_capacity(1024 * 1024, UpTo { file: dest, room }));
     let method = if compress { zip::CompressionMethod::Deflated } else { zip::CompressionMethod::Stored };
     let opts = zip::write::SimpleFileOptions::default().compression_method(method).large_file(true);
     let mut walk = walkdir::WalkDir::new(src).follow_links(false).into_iter();
@@ -83,7 +120,9 @@ pub fn zip_dir(src: &Path, dest: std::fs::File, exclude: &[String], compress: bo
     Ok(())
 }
 
-pub fn unzip_into(zip_file: std::fs::File, dest: &Path) -> crate::store::anyhow_lite::Result<()> {
+/// Unpack a zip, up to `most` bytes of files. A zip can hold more than it says.
+pub fn unzip_into(zip_file: std::fs::File, dest: &Path, most: u64) -> crate::store::anyhow_lite::Result<()> {
+    let mut left = most;
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(zip_file))?;
     for i in 0..zip.len() {
         let mut e = zip.by_index(i)?;
@@ -96,7 +135,10 @@ pub fn unzip_into(zip_file: std::fs::File, dest: &Path) -> crate::store::anyhow_
                 std::fs::create_dir_all(p)?;
             }
             let mut f = std::fs::File::create(&out)?;
-            std::io::copy(&mut e, &mut f)?;
+            left -= std::io::copy(&mut (&mut e).take(left), &mut f)?;
+            if left == 0 && e.read(&mut [0u8; 1])? > 0 {
+                return Err("What's in the zip doesn't fit on this server's disk".into());
+            }
             #[cfg(unix)]
             if let Some(mode) = e.unix_mode() {
                 use std::os::unix::fs::PermissionsExt;
@@ -154,12 +196,30 @@ pub async fn list(State(st): State<AppState>, user: AuthUser, AxPath(id): AxPath
 
 pub async fn create(State(st): State<AppState>, user: AuthUser, AxPath(id): AxPath<String>) -> ApiResult<Json<serde_json::Value>> {
     let (cfg, _) = check(&st, &user, &id)?;
-    let name = make_backup(&st, &cfg).await.map_err(AppError::from)?;
+    let name = to_the_end(async move { make_backup(&st, &cfg).await }).await?.map_err(AppError::from)?;
     Ok(Json(serde_json::json!({ "name": name })))
+}
+
+/// Work that must not stop halfway when the browser is closed, like when the server has been told to
+/// stop saving, or its files are being swapped.
+pub async fn to_the_end<T: Send + 'static>(work: impl std::future::Future<Output = T> + Send + 'static) -> ApiResult<T> {
+    Ok(tokio::spawn(work).await?)
+}
+
+/// Half backups from when the panel was stopped halfway. They'd take room that nobody sees.
+pub fn clear_halves(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().ends_with(".zip.part") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// Make a backup of a server (used by the Backups tab and by schedules). Returns its file name.
 pub async fn make_backup(st: &AppState, cfg: &crate::store::ServerConfig) -> Result<String, String> {
+    // Also keeps the files where they are until the backup is done.
+    let _hold = crate::disks::hold(&cfg.id).await;
+    let room = crate::disks::room(st, &st.server(&cfg.id).unwrap_or_else(|_| cfg.clone())).map_err(|e| e.message)?;
     let dir = st.backup_dir(&cfg.id);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let rt = st.manager.get(cfg);
@@ -187,11 +247,12 @@ pub async fn make_backup(st: &AppState, cfg: &crate::store::ServerConfig) -> Res
     let part = dest.with_extension("zip.part");
     let file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
     let (exclude, compress) = (cfg.backup_exclude.clone(), cfg.backup_compress);
-    let result = st.jail(cfg).sync(move |src| zip_dir(src, file, &exclude, compress).map_err(|e| e.to_string())).await.and_then(|r| r);
+    let result = st.jail(cfg).sync(move |src| zip_dir(src, file, &exclude, compress, room).map_err(why)).await.and_then(|r| r);
     let result = result.and_then(|()| std::fs::rename(&part, &dest).map_err(|e| e.to_string()));
     if result.is_err() {
         let _ = std::fs::remove_file(&part);
     }
+    let result = result.map_err(|e| if is_full(&e) { format!("There's no room for the backup on this server's disk. Nothing was deleted. Delete old backups or files, or get a bigger disk limit. Backups count for the limit too ({}).", crate::disks::size(cfg.disk_mb)) } else { e });
     if running {
         let _ = match words {
             Edition::Java => rt.send_command("save-on").await,
@@ -230,13 +291,21 @@ pub async fn restore(State(st): State<AppState>, user: AuthUser, AxPath((id, nam
     if rt.status() != Status::Stopped {
         return Err(AppError::conflict("Stop the server before restoring a backup"));
     }
+    let zip = std::fs::File::open(&zip_path)?;
     rt.push(format!("[Panel] Restoring backup {name}..."));
     // Nothing else can start or install while the files are swapped.
     rt.set_status(Status::Installing);
-    let r = replace_files(&st, &cfg, std::fs::File::open(&zip_path)?).await;
-    rt.set_status(Status::Stopped);
-    r.map_err(AppError::from)?;
-    rt.push(format!("[Panel] Restored backup {name}."));
+    to_the_end(async move {
+        let r = replace_files(&st, &cfg, zip).await;
+        rt.push(match &r {
+            Ok(()) => format!("[Panel] Restored backup {name}."),
+            Err(e) => format!("[Panel] The backup wasn't restored: {e}"),
+        });
+        rt.set_status(Status::Stopped);
+        r
+    })
+    .await?
+    .map_err(AppError::from)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -245,20 +314,43 @@ pub async fn restore(State(st): State<AppState>, user: AuthUser, AxPath((id, nam
 pub async fn replace_files(st: &AppState, cfg: &crate::store::ServerConfig, zip: std::fs::File) -> Result<(), String> {
     let text = |e: std::io::Error| e.to_string();
     let dir = st.server_dir(&cfg.id);
-    let new = st.data_dir.join("servers").join(format!("{}.new", cfg.id));
+    let own_disk = crate::disks::own_disk(&st.data_dir, &cfg.id).is_some();
+    // Files on a full disk only fit after the old ones are gone. Then they wait outside for a moment.
+    let room = crate::disks::usage(st, cfg).map(|u| u.room);
+    let big = zip::ZipArchive::new(std::io::BufReader::new(&zip)).ok().and_then(|z| z.decompressed_size()).unwrap_or(u128::MAX);
+    let outside = own_disk && room.is_some_and(|r| big + big / 20 + 8 * 1024 * 1024 > r as u128);
+    let new = if own_disk && !outside { dir.with_file_name("files.new") } else { st.data_dir.join("servers").join(format!("{}.new", cfg.id)) };
+    let most = if cfg.disk_mb == 0 { u64::MAX } else { cfg.disk_mb as u64 * 1024 * 1024 };
     if new.exists() {
         std::fs::remove_dir_all(&new).map_err(text)?;
     }
     crate::jail::make_dir(&new, cfg.uid).map_err(text)?;
-    let r = crate::jail::Jail::new(cfg.uid, crate::docker::full_path(&new)).sync(move |d| unzip_into(zip, d).map_err(|e| e.to_string())).await.and_then(|r| r);
-    if let Err(e) = r {
+    let r = crate::jail::Jail::new(cfg.uid, crate::docker::full_path(&new)).sync(move |d| unzip_into(zip, d, most).map_err(why)).await.and_then(|r| r);
+    let (n, d, old) = (new.clone(), dir.clone(), st.backup_dir(&cfg.id));
+    let r = match r {
+        Ok(()) => tokio::task::spawn_blocking(move || {
+            if outside {
+                // Checked before the old files go, so there's always one whole set.
+                let (takes, kept) = (crate::disks::measure(&n), crate::disks::measure(&old));
+                if takes + takes / 50 + kept > most {
+                    return Err("What's in the zip doesn't fit on this server's disk. Delete old backups, or get a bigger disk limit.".to_string());
+                }
+            }
+            if d.exists() {
+                std::fs::remove_dir_all(&d).map_err(text)?;
+            }
+            if outside { crate::disks::bring_in(&n, &d) } else { std::fs::rename(&n, &d).map_err(text) }
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r),
+        Err(e) => Err(e),
+    };
+    // After a failed copy the files outside are the only whole set, so they stay.
+    if new.exists() && dir.exists() {
         let _ = std::fs::remove_dir_all(&new);
-        return Err(e);
     }
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(text)?;
-    }
-    std::fs::rename(&new, &dir).map_err(text)
+    r
 }
 
 pub async fn delete(State(st): State<AppState>, user: AuthUser, AxPath((id, name)): AxPath<(String, String)>) -> ApiResult<Json<serde_json::Value>> {
@@ -279,9 +371,13 @@ mod tests {
         std::fs::write(src.path().join("server.properties"), "a=b\n").unwrap();
         let out = tempfile::tempdir().unwrap();
         let z = out.path().join("b.zip");
-        zip_dir(src.path(), std::fs::File::create(&z).unwrap(), &[], true).unwrap();
+        zip_dir(src.path(), std::fs::File::create(&z).unwrap(), &[], true, u64::MAX).unwrap();
+        let small = zip_dir(src.path(), std::fs::File::create(out.path().join("s")).unwrap(), &[], false, 50_000).map_err(why).unwrap_err();
+        assert!(is_full(&small), "{small}");
+        std::fs::remove_file(out.path().join("s")).unwrap();
         let dest = tempfile::tempdir().unwrap();
-        unzip_into(std::fs::File::open(&z).unwrap(), dest.path()).unwrap();
+        unzip_into(std::fs::File::open(&z).unwrap(), dest.path(), 100_004).unwrap();
+        assert!(unzip_into(std::fs::File::open(&z).unwrap(), tempfile::tempdir().unwrap().path(), 100_003).is_err());
         assert_eq!(std::fs::read(dest.path().join("world/region/r.0.0.mca")).unwrap().len(), 100_000);
         assert_eq!(std::fs::read_to_string(dest.path().join("server.properties")).unwrap(), "a=b\n");
         assert!(valid_name("2026-12-23_10-00-00.zip").is_ok());

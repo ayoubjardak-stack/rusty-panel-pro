@@ -427,7 +427,18 @@ impl Manager {
         rt.stop_requested.store(false, std::sync::atomic::Ordering::SeqCst);
         rt.set_cancel(false);
         let crash_tx = self.crash_tx.lock().unwrap().clone();
-        match launch(st, cfg, &rt, crash_tx).await {
+        let say = rt.clone();
+        // The limit as it is now, which can be newer than what the caller knew.
+        let now = st.server(&cfg.id).map_err(|e| e.message);
+        let ready = match &now {
+            Ok(c) => crate::disks::ready(st, c, move |l| say.push(l)).await,
+            Err(e) => Err(e.clone()),
+        };
+        let started = match ready {
+            Ok(()) => launch(st, cfg, &rt, crash_tx).await,
+            Err(e) => Err(e),
+        };
+        match started {
             Ok(()) => Ok(()),
             Err(e) => {
                 let cancelled = e == crate::install::CANCELLED;

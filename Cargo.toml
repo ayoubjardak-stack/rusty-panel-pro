@@ -1,6 +1,6 @@
 [package]
 name = "rusty-panel-pro"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 edition = "2021"
 description = "Rusty Panel Pro: game servers in their own containers, with users, limits and renewals"
 license = "GPL-3.0-only"

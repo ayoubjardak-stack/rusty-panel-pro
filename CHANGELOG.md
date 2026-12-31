@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.0-beta.2
+
+- Disk limits for users and servers, Auto limits that fit your computer, and Auto renewal: big servers renew sooner, small ones later.
+- A server with a disk limit can't write past it, also not with uploads or backups. Nothing is deleted when it's full.
+- Admins pick the limits, or let the panel divide the computer's memory, processor and disk between a number of users.
+- Changing the renewal time never takes time away from servers that are running.
+- Closing the browser during a backup, a restore or a copy doesn't stop it halfway any more.
+- An upload that doesn't fit says so before it starts.
+- After an update everything stays as it was. Pick a disk limit in Admin settings, Limits and renewals.
+
 ## 0.1.0-beta.1
 
 - First beta of Rusty Panel Pro: a Linux app that runs every game server in its own Docker container.

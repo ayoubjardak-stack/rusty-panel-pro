@@ -12,7 +12,7 @@ pub type ApiResult<T> = Result<T, AppError>;
 
 impl AppError {
     pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        AppError { status, message: message.into() }
+        AppError { status, message: crate::disks::plain_words(message.into()) }
     }
     pub fn bad(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)

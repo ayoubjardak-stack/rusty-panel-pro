@@ -447,6 +447,16 @@ pub struct Run {
     pub read: Vec<(PathBuf, String)>,
 }
 
+/// How much disk a new server gets at most when nobody picks a number, in MB.
+pub fn normal_disk(flavor: &str) -> u32 {
+    // These two are downloads of many gigabytes, and updating needs more for a moment.
+    match flavor {
+        "rust-game" => 30 * 1024,
+        "palworld" => 20 * 1024,
+        _ => 10 * 1024,
+    }
+}
+
 fn port_of(cfg: &ServerConfig, pack: &Pack, p: &PackPort) -> u16 {
     if p.private {
         // Inside the container only. It moves out of the way when a public port got the same number.
@@ -881,6 +891,11 @@ mod tests {
         assert_eq!(port_of(&c, &p, &p.ports[1]), 7001);
         c.port = 7001;
         assert_eq!((port_of(&c, &p, &p.ports[0]), port_of(&c, &p, &p.ports[1])), (7001, 7011));
+    }
+
+    #[test]
+    fn big_games_get_a_big_disk() {
+        assert_eq!((normal_disk("paper"), normal_disk("rust-game")), (10 * 1024, 30 * 1024));
     }
 
     #[test]

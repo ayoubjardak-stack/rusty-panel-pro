@@ -363,3 +363,6 @@ textarea { width: 100%; box-sizing: border-box; }
   .tiles { grid-template-columns: repeat(2, 1fr); } .tile { padding: 12px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 1ms !important; } }
+.renews { margin: 0 0 14px; }
+.renews .ico { width: 15px; height: 15px; vertical-align: -3px; }
+.renews:empty { display: none; }

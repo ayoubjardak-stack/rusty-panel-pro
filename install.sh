@@ -107,6 +107,17 @@ install_compose() {
   if docker compose version >/dev/null 2>&1; then ok "Docker Compose is installed"; else note "Docker Compose couldn't be installed. The panel works without it."; fi
 }
 
+# Disk limits need these. Nearly every Linux has them already.
+install_disk_tools() {
+  if have mkfs.ext4 && have resize2fs && have losetup; then return; fi
+  if have apt-get; then DEBIAN_FRONTEND=noninteractive apt-get install -y e2fsprogs mount >/dev/null 2>&1 || true
+  elif have dnf; then dnf install -y e2fsprogs util-linux >/dev/null 2>&1 || true
+  elif have yum; then yum install -y e2fsprogs util-linux >/dev/null 2>&1 || true
+  elif have pacman; then pacman -S --noconfirm e2fsprogs util-linux >/dev/null 2>&1 || true
+  elif have zypper; then zypper --non-interactive install e2fsprogs util-linux >/dev/null 2>&1 || true; fi
+  have mkfs.ext4 || note "The program mkfs.ext4 is missing, so disk limits aren't strict. Install e2fsprogs to fix that."
+}
+
 # ---------- the panel ----------
 # Where this script is, when it was started from a copy of the repo and not over the internet.
 own_folder() {
@@ -273,12 +284,18 @@ uninstall() {
     # shellcheck disable=SC2086
     [ -z "$list" ] || docker network rm $list >/dev/null 2>&1 || true
   fi
+  # Servers with a disk limit have a small disk of their own, which is a file in the data folder.
+  local d
+  for d in "$DATA"/disks/*/; do
+    if [ -d "$d" ] && mountpoint -q "$d"; then umount "$d" 2>/dev/null || umount -l "$d" 2>/dev/null || true; fi
+  done
   rm -f "$UNIT" "$BIN"
   rm -rf "$SHARE"
   systemctl daemon-reload
   ok "The panel and its containers are gone. Docker stays."
   if [ -f "$DATA/panel.json" ] && ask "Delete all servers, worlds and backups in $DATA too? This can't be undone."; then
-    rm -rf "${DATA:?}" "$CONF"
+    # --one-file-system: never into something that's still mounted in there.
+    rm -rf --one-file-system "${DATA:?}" "$CONF"
     ok "The data is deleted"
   else
     ok "Your servers' files are still in $DATA. Installing the panel again brings them back."
@@ -304,6 +321,7 @@ main() {
   get_panel
   install_docker
   install_compose
+  install_disk_tools
   install_panel
   finish
 }

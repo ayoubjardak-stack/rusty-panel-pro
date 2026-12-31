@@ -165,6 +165,11 @@ function hostAlerts(sys) {
     out.push(`<b>This Linux can't hold servers to their ${!sys.docker.memory_limit ? "memory" : "processor"} limit, so your users' servers can't start.</b> ${!sys.docker.memory_limit
       ? `On a Raspberry Pi, add <span class="mono">cgroup_enable=memory cgroup_memory=1</span> to the end of the line in <span class="mono">/boot/firmware/cmdline.txt</span> and restart it.` : "Your Linux needs a kernel with processor limits (CFS quota)."} Your own servers do start.`);
   }
+  const link = `<a href="#/settings/limits">Limits and renewals</a>`;
+  if (sys.no_disk_limit) out.push(`<b>Your users have no disk limit yet, so one of them could fill this computer.</b> Pick one, or let the panel do it, in ${link}.`);
+  if (sys.disk && !sys.disk.strict && sys.given.disk_mb) out.push(`<b>Disk limits aren't strict on this computer.</b> The panel measures every half minute and stops a server that's over its limit, so it can go over for a moment. It can't make closed disks here: ${esc(sys.disk.why_not || "unknown")}.`);
+  if (sys.disk && sys.disk.free < 2147483648) out.push(`<b>This computer has only ${fmtBytes(sys.disk.free)} of disk free.</b> Delete old backups or other files, or servers stop saving.`);
+  else if (sys.disk && sys.given.disk_mb * 1048576 > sys.disk.total) out.push(`Your servers may use ${gb(sys.given.disk_mb)} of disk together, and this computer has ${fmtBytes(sys.disk.total)}. That's fine until they really fill up.`);
   if (sys.given && sys.memory_total && sys.given.memory_mb * 1048576 > sys.memory_total) out.push(`Your servers may use ${gb(sys.given.memory_mb)} of memory together, and this computer has ${fmtBytes(sys.memory_total)}. That's fine while they don't all run at the same time.`);
   return out.map((t) => `<div class="note warn small">${t}</div>`).join("");
 }
@@ -179,6 +184,7 @@ function serverCard(s) {
       ${s.edition === "bot" ? "" : `<div><span>Players</span><b>${on ? s.players.length : 0}${s.max_players ? " / " + s.max_players : ""}</b></div>`}
       <div><span>Processor</span><b>${on ? s.cpu.toFixed(0) + "%" : "-"}${s.cpu_limit ? ` <small>of ${s.cpu_limit}%</small>` : ""}</b></div>
       <div><span>Memory</span><b>${on ? fmtBytes(s.memory_used) : "-"} <small>of ${gb(s.memory_mb)}</small></b><div class="bar"><div style="width:${on ? Math.min(100, (s.memory_used / mem) * 100) : 0}%"></div></div></div>
+      ${s.disk ? `<div><span>Disk</span><b>${fmtBytes(s.disk.used)} <small>of ${gb(s.disk_limit)}</small></b><div class="bar ${s.disk.used / s.disk.limit > 0.9 ? "full" : ""}"><div style="width:${Math.min(100, (s.disk.used / s.disk.limit) * 100)}%"></div></div></div>` : ""}
     </div>
     ${renewHtml(s)}
     <div class="s-foot"><div class="s-addr ellip">${port}</div><div class="row">${can("power") ? powerButtons(s, true) : ""}</div></div></article>`;
@@ -204,8 +210,8 @@ async function pageDashboard() {
     $$("#d-seg button").forEach((b) => (b.onclick = () => { show = b.dataset.k; sessionStorage.setItem("show", show); last = ""; draw(); }));
     $("#d-alerts").innerHTML = isAdmin() ? hostAlerts(sys) : "";
     $("#d-stats").innerHTML = isAdmin()
-      ? meter("Processor", sys.cpu, 100, sys.cpu.toFixed(0) + "%") + meter("Memory", sys.memory_used, sys.memory_total, `${fmtBytes(sys.memory_used)} of ${fmtBytes(sys.memory_total)}`) + meter("Memory given to servers", sys.given.memory_mb * 1048576, sys.memory_total, gb(sys.given.memory_mb))
-      : sys.limits ? meter("Your servers", sys.limits.used.servers, sys.limits.max.servers, `${sys.limits.used.servers} of ${sys.limits.max.servers}`) + meter("Your memory", sys.limits.used.memory_mb, sys.limits.max.memory_mb, `${gb(sys.limits.used.memory_mb)} of ${gb(sys.limits.max.memory_mb)}`) + meter("Your processor", sys.limits.used.cpu, sys.limits.max.cpu, `${sys.limits.used.cpu / 100} of ${coresText(sys.limits.max.cpu)}`) : "";
+      ? meter("Processor", sys.cpu, 100, sys.cpu.toFixed(0) + "%") + meter("Memory", sys.memory_used, sys.memory_total, `${fmtBytes(sys.memory_used)} of ${fmtBytes(sys.memory_total)}`) + meter("Memory given to servers", sys.given.memory_mb * 1048576, sys.memory_total, gb(sys.given.memory_mb)) + (sys.disk ? meter("Disk", sys.disk.total - sys.disk.free, sys.disk.total, `${fmtBytes(sys.disk.free)} free`) : "")
+      : sys.limits ? meter("Your servers", sys.limits.used.servers, sys.limits.max.servers, `${sys.limits.used.servers} of ${sys.limits.max.servers}`) + meter("Your memory", sys.limits.used.memory_mb, sys.limits.max.memory_mb, `${gb(sys.limits.used.memory_mb)} of ${gb(sys.limits.max.memory_mb)}`) + meter("Your processor", sys.limits.used.cpu, sys.limits.max.cpu, `${sys.limits.used.cpu / 100} of ${coresText(sys.limits.max.cpu)}`) + (sys.limits.max.disk_mb ? meter("Your disk", sys.limits.used.disk_mb, sys.limits.max.disk_mb, `${gb(sys.limits.used.disk_mb)} of ${gb(sys.limits.max.disk_mb)}`) : "") : "";
     const html = list.length ? list.map(serverCard).join("") : `<div class="welcome"><div class="welcome-ico">${cube("java")}${cube("proxy")}${cube("bedrock")}</div><h2>${all.length ? "Nothing here" : "No servers yet"}</h2>
       <p class="muted">${sys.may_create ? "Pick a game, give it a name, and it's ready to play in a few minutes." : "Ask an admin to give you a server."}</p>${sys.may_create ? `<button class="btn-primary btn-lg" id="d-new">${ico("plus")} Make your first server</button>` : ""}</div>`;
     // Only when something changed, so a button isn't swapped under the pointer.
@@ -222,34 +228,72 @@ async function pageDashboard() {
 
 // ---------- making a server ----------
 // How much this user can still give a new server. `now` is what this server has already.
-async function room(now = { memory_mb: 0, cpu: 0 }) {
+async function room(now = { memory_mb: 0, cpu: 0, disk_mb: 0 }) {
   const sys = await api("GET", "/system"), l = sys.limits;
-  if (!l) return { memory: Math.max(1024, Math.floor((sys.memory_total || 17179869184) / 1048576)), cpu: ((sys.docker && sys.docker.cpus) || 4) * 100, limited: false, sys };
-  return { memory: Math.max(0, l.max.memory_mb - l.used.memory_mb + now.memory_mb), cpu: Math.max(0, l.max.cpu - l.used.cpu + now.cpu), servers: l.max.servers - l.used.servers, limited: true, sys };
+  if (!l) return { memory: Math.max(1024, Math.floor((sys.memory_total || 17179869184) / 1048576)), cpu: ((sys.docker && sys.docker.cpus) || 4) * 100, disk: Math.max(now.disk_mb, Math.floor(((sys.disk && sys.disk.free) || 107374182400) / 1048576)), limited: false, sys };
+  // Without a disk limit there's nothing for a user to divide.
+  return { memory: Math.max(0, l.max.memory_mb - l.used.memory_mb + now.memory_mb), cpu: Math.max(0, l.max.cpu - l.used.cpu + now.cpu), disk: l.max.disk_mb ? Math.max(0, l.max.disk_mb - l.used.disk_mb + now.disk_mb) : null, servers: l.max.servers - l.used.servers, limited: true, sys };
 }
+const roomFor = (s) => room({ memory_mb: s.memory_mb, cpu: s.cpu_limit, disk_mb: s.disk_limit });
+const GAME_DISK = { "rust-game": 30720, palworld: 20480 };
 
-// Memory and processor, as sliders with a number next to them.
-function powerFields(r, mem, cpu, least = 512) {
+// Memory, processor and disk, as sliders with a number next to them. Disk is in GB, 0 is no limit.
+function powerFields(r, mem, cpu, least = 512, disk = 0) {
   const top = Math.max(least, r.memory), step = least < 512 ? 64 : MB_STEP;
   mem = Math.max(least, Math.min(mem, top));
   const c = r.limited ? Math.min(cpu || 100, r.cpu) || r.cpu : cpu;
+  const inGb = (mb) => Math.floor((mb / 1024) * 100) / 100, dTop = inGb(r.disk || 0), dLeast = r.limited ? 0.2 : 0, d = inGb(r.limited ? Math.max(205, Math.min(disk || 10240, r.disk || 0)) : disk);
   return `<div class="slide" data-slide="mem"><div class="slide-top"><b>Memory</b><span class="slide-num"><input name="memory_mb" type="number" min="${least}" ${r.limited ? `max="${top}"` : ""} step="1" value="${mem}"> MB</span></div>
       <input type="range" min="${least}" max="${top}" step="${step}" value="${mem}" aria-label="Memory"><div class="muted small" data-say></div></div>
     <div class="slide" data-slide="cpu"><div class="slide-top"><b>Processor</b><span class="slide-num"><input name="cpu" type="number" min="${r.limited ? 10 : 0}" ${r.limited ? `max="${r.cpu}"` : ""} step="1" value="${c}"> %</span></div>
-      <input type="range" min="${r.limited ? 10 : 0}" max="${r.cpu}" step="10" value="${c}" aria-label="Processor"><div class="muted small" data-say></div></div>`;
+      <input type="range" min="${r.limited ? 10 : 0}" max="${r.cpu}" step="10" value="${c}" aria-label="Processor"><div class="muted small" data-say></div></div>
+    ${r.disk === null ? "" : `<div class="slide" data-slide="disk"><div class="slide-top"><b>Disk</b><span class="slide-num"><input name="disk_gb" type="number" min="${dLeast}" ${r.limited ? `max="${Math.max(dLeast, dTop)}"` : ""} step="0.01" value="${d}" data-was="${d}" data-mb="${disk}"> GB</span></div>
+      <input type="range" min="${dLeast}" max="${Math.max(dLeast, dTop)}" step="${dTop > 20 ? 1 : 0.1}" value="${d}" aria-label="Disk"><div class="muted small" data-say></div></div>`}
+    <p class="muted small renews" data-renews></p>`;
 }
+// The disk field in MB. A number nobody touched stays exactly what it was.
+const diskMb = (f) => (f.disk_gb ? (f.disk_gb.value === f.disk_gb.dataset.was && Number(f.disk_gb.dataset.mb) ? Number(f.disk_gb.dataset.mb) : Math.round(Number(f.disk_gb.value) * 1024)) : undefined);
+
+// How often a server of this size has to be renewed. The same sum as in the panel's limits.rs.
+function renewsEvery(sys, mem, cpu, disk) {
+  const c = sys.computer, r = sys.renewals;
+  if (!r.sizes || !c || !c.memory_mb) return { days: r.days };
+  const part = (n, of) => Math.min(100, Math.floor((n * 100) / Math.max(1, of)));
+  const p = [part(mem, c.memory_mb), cpu ? part(cpu, c.cpus * 100) : 100, part(disk || 10240, c.disk_mb)];
+  const share = Math.floor(p.reduce((a, b) => a + b, 0) / p.length), i = share < 15 ? 0 : share < 30 ? 1 : 2;
+  return { days: r.sizes[i], size: ["small", "middle-sized", "big"][i] };
+}
+const everyDays = (n) => (n === 1 ? "every day" : `every ${n} days`);
+
 function bindSlides(root, r) {
+  const renews = $("[data-renews]", root);
+  const tellRenew = () => {
+    if (!renews || !r.limited) return;
+    const { days, size } = renewsEvery(r.sys, Number(root.memory_mb.value), Number(root.cpu.value), diskMb(root));
+    renews.innerHTML = days ? `${ico("clock")} ${size ? `This is a ${size} server on this computer, so you renew it <b>${everyDays(days)}</b>.${size === "small" ? "" : " Smaller servers can wait longer."}` : `You renew it <b>${everyDays(days)}</b>.`}` : `${ico("clock")} It never has to be renewed.`;
+  };
   $$("[data-slide]", root).forEach((d) => {
-    const n = $("input[type=number]", d), s = $("input[type=range]", d), say = $("[data-say]", d), mem = d.dataset.slide === "mem";
+    const n = $("input[type=number]", d), s = $("input[type=range]", d), say = $("[data-say]", d), what = d.dataset.slide;
     const tell = () => {
-      const v = Number(n.value) || 0;
-      say.textContent = mem ? `${gb(v)}${r.limited ? `. You have ${gb(r.memory)} left to give.` : `. This computer has ${gb(r.memory)}.`}` : v ? `${coresText(v)}. 100% is one processor core.${r.limited ? ` You have ${coresText(r.cpu)} left to give.` : ""}` : "No limit: it can use every core.";
-      s.style.setProperty("--at", `${((s.value - s.min) / Math.max(1, s.max - s.min)) * 100}%`);
+      const v = Number(n.value) || 0, left = (t) => (r.limited ? ` You have ${t} left to give.` : "");
+      say.textContent = what === "mem" ? `${gb(v)}.${r.limited ? left(gb(r.memory)) : ` This computer has ${gb(r.memory)}.`}`
+        : what === "disk" ? (v ? `Its files and backups together.${r.limited ? left(gb(r.disk)) : ` This computer has ${gb(r.disk)} free.`}` : "No limit: it can fill the computer's disk.")
+        : v ? `${coresText(v)}. 100% is one processor core.${left(coresText(r.cpu))}` : r.limited ? "You have no processor left to give. Make another server's smaller, or ask an admin." : "No limit: it can use every core.";
+      s.style.setProperty("--at", `${((s.value - s.min) / Math.max(0.1, s.max - s.min)) * 100}%`);
+      tellRenew();
     };
     s.oninput = () => { n.value = s.value; tell(); };
     n.oninput = () => { s.value = n.value; tell(); };
     tell();
   });
+}
+
+// Before an upload: does it fit? Says so at once, not after sending everything.
+async function fitsDisk(s, files) {
+  const now = await api("GET", "/servers/" + s.id).catch(() => s), size = [...files].reduce((n, f) => n + f.size, 0);
+  if (!now.disk || size <= now.disk.room) return true;
+  toast(`That's ${fmtBytes(size)}, and this server's disk has ${fmtBytes(now.disk.room)} left. Delete files or backups, or get a bigger disk limit.`, true);
+  return false;
 }
 
 // A game's own settings.
@@ -313,13 +357,14 @@ async function newDetails(kind, { g, java, bedrock }) {
   const groups = game ? [] : [...new Set(flavors.map((x) => x.group))];
   const m = modal(`<div class="modal-title">${game ? `<img class="kind-ico" src="/api/games/${esc(game.id)}/icon" alt="" data-ph="${esc(game.name)}">` : cube(kind)}<h2>New ${esc(game ? game.name : EDITION[kind])} server</h2></div>
     ${r.limited && r.memory < least ? `<div class="note warn small">It needs ${gb(least)} of memory, and you have ${gb(r.memory)} left to give.</div>` : ""}
+    ${r.limited && r.disk !== null && r.disk < 205 ? `<div class="note warn small">You have no disk left to give. Make another server's disk smaller, or ask an admin.</div>` : ""}
     <form id="ns">
       <label><span><b>Name</b></span><input name="name" required maxlength="60" placeholder="${game ? `My ${esc(game.name)} server` : "My survival world"}" autocomplete="off"></label>
       ${game ? (game.note ? `<div class="note small">${esc(game.note)}</div>` : "") : `<div class="form-grid">
         <label><span><b>Type</b></span><select name="flavor">${groups.map((x) => `<optgroup label="${esc(x)}">${flavors.filter((y) => y.group === x).map((y) => `<option value="${y.id}">${esc(y.label)}</option>`).join("")}</optgroup>`).join("")}</select></label>
         <label id="ns-ver"><span><b>Version</b></span><select name="version"><option value="latest">Latest</option></select></label></div>
       <div class="note small" id="ns-note"></div>`}
-      ${powerFields(r, best, r.limited ? 100 : 0, least)}
+      ${powerFields(r, best, r.limited ? 100 : 0, least, game && GAME_DISK[game.id] && r.limited ? GAME_DISK[game.id] : 0)}
       ${game ? `<div class="form-grid">${gameFields(game, (f) => f.default, false)[0]}</div>${gameFields(game, (f) => f.default, false)[1]}` : ""}
       ${owner}
       <details class="more"><summary>More options</summary><div class="form-grid">
@@ -347,7 +392,7 @@ async function newDetails(kind, { g, java, bedrock }) {
   if (!game) { f.flavor.value = first.id; f.flavor.onchange = type; type(); }
   f.onsubmit = async (e) => {
     e.preventDefault();
-    const body = { name: f.elements.name.value, edition: game ? "game" : kind, flavor: game ? game.id : f.flavor.value, version: game ? "" : f.version.value, memory_mb: Number(f.memory_mb.value), cpu: Number(f.cpu.value), accept_eula: !game && f.accept_eula.checked, owner: f.owner ? f.owner.value : "" };
+    const body = { name: f.elements.name.value, edition: game ? "game" : kind, flavor: game ? game.id : f.flavor.value, version: game ? "" : f.version.value, memory_mb: Number(f.memory_mb.value), cpu: Number(f.cpu.value), disk_mb: diskMb(f) || undefined, accept_eula: !game && f.accept_eula.checked, owner: f.owner ? f.owner.value : "" };
     if (f.port.value) body.port = Number(f.port.value);
     if (game) body.values = gameValues(f, game);
     $("#ns-go", m).disabled = true;
@@ -364,8 +409,8 @@ async function pageUsers() {
   await shell("users", `<div class="page-head"><div><h1>Users</h1><div class="muted">Each user gets their own servers, inside the limits you set.</div></div><button class="btn-primary" id="u-new">${ico("plus")} Add user</button></div>
     <div class="s-grid">${users.map((u) => `<article class="s-card u-card"><div class="s-main"><span class="avatar big">${esc(u.username[0].toUpperCase())}</span><div class="s-text"><div class="s-name ellip">${esc(u.username)}${u.id === state.me.id ? ` <span class="muted small">(you)</span>` : ""}</div>
         <div class="s-sub">${u.role === "admin" ? "Admin: no limits" : "User"}${u.two_factor ? " &middot; two-factor on" : ""}</div></div></div>
-      ${u.max ? `<div class="u-meters">${meter("Servers", u.used.servers, u.max.servers, `${u.used.servers} of ${u.max.servers}`)}${meter("Memory", u.used.memory_mb, u.max.memory_mb, `${gb(u.used.memory_mb)} of ${gb(u.max.memory_mb)}`)}${meter("Processor", u.used.cpu, u.max.cpu, `${u.used.cpu / 100} of ${coresText(u.max.cpu)}`)}</div>
-      <div class="muted small">${renewDays(u, st) ? `Renews every ${renewDays(u, st)} ${renewDays(u, st) === 1 ? "day" : "days"}` : "Never has to renew"}</div>` : ""}
+      ${u.max ? `<div class="u-meters">${meter("Servers", u.used.servers, u.max.servers, `${u.used.servers} of ${u.max.servers}`)}${meter("Memory", u.used.memory_mb, u.max.memory_mb, `${gb(u.used.memory_mb)} of ${gb(u.max.memory_mb)}`)}${meter("Processor", u.used.cpu, u.max.cpu, `${u.used.cpu / 100} of ${coresText(u.max.cpu)}`)}${meter("Disk", u.used.disk_mb, u.max.disk_mb, u.max.disk_mb ? `${gb(u.used.disk_mb)} of ${gb(u.max.disk_mb)}` : "No limit")}</div>
+      <div class="muted small">${st.renew_auto && u.limits.renew_days == null ? "Renews by each server's size" : renewDays(u, st) ? `Renews every ${renewDays(u, st)} ${renewDays(u, st) === 1 ? "day" : "days"}` : "Never has to renew"}</div>` : ""}
       <div class="s-foot"><div class="muted small">Since ${esc(new Date(u.created * 1000).toLocaleDateString())}</div><div class="row"><button class="btn-sm" data-edit="${u.id}">Edit</button>${u.id !== state.me.id ? `<button class="btn-sm btn-quiet" data-del="${u.id}">Delete</button>` : ""}</div></div></article>`).join("")}</div>`);
   $("#crumb").textContent = "Users";
   $("#u-new").onclick = () => userModal(null, st);
@@ -405,7 +450,8 @@ async function userModal(u, st) {
       ${lim("max_servers", "Servers", "at most", l.max_servers, st.max_servers)}
       ${lim("max_memory_mb", "Memory", "in MB, for all their servers together", l.max_memory_mb, st.max_memory_mb)}
       ${lim("max_cpu", "Processor", "in %, for all together. 100 is one core.", l.max_cpu, st.max_cpu)}
-      ${lim("renew_days", "Renew every", "days. 0 is never.", l.renew_days, st.renew_days)}</div>
+      ${lim("max_disk_gb", "Disk", "in GB, for files and backups. 0 is no limit.", l.max_disk_mb == null ? null : l.max_disk_mb / 1024, st.max_disk_mb ? st.max_disk_mb / 1024 : "No limit", 0.01)}
+      ${lim("renew_days", "Renew every", "days. 0 is never.", l.renew_days, st.renew_auto ? "By size" : st.renew_days)}</div>
       <details class="more" ${u && u.servers.length ? "open" : ""}><summary>Share other servers, and what they may do</summary>
       <div class="muted small">Other servers they can open. These don't count in their limits.</div>
       <div class="perm-grid">${shared.map((s) => `<label class="check"><input type="checkbox" name="srv" value="${s.id}" ${u && u.servers.includes(s.id) ? "checked" : ""}> <span>${esc(s.name)}</span></label>`).join("") || `<div class="muted small">There are none yet.</div>`}</div>
@@ -420,7 +466,7 @@ async function userModal(u, st) {
     e.preventDefault();
     const n = (k) => (f[k].value === "" ? null : Number(f[k].value));
     const body = { role: f.role.value, servers: $$("input[name=srv]:checked", f).map((c) => c.value), permissions: $$("input[name=perm]:checked", f).map((c) => c.value),
-      limits: { max_servers: n("max_servers"), max_memory_mb: n("max_memory_mb"), max_cpu: n("max_cpu"), renew_days: n("renew_days") } };
+      limits: { max_servers: n("max_servers"), max_memory_mb: n("max_memory_mb"), max_cpu: n("max_cpu"), max_disk_mb: n("max_disk_gb") === null ? null : Math.round(n("max_disk_gb") * 1024), renew_days: n("renew_days") } };
     if (f.reset2fa && f.reset2fa.checked) body.reset_2fa = true;
     if (f.password.value) body.password = f.password.value;
     const ok = u ? await run(() => api("PUT", "/users/" + u.id, body), "Saved") : await run(() => api("POST", "/users", { ...body, username: f.username.value }), "User added");
@@ -483,29 +529,50 @@ function setLook(st) {
   };
 }
 
-function setLimits(st) {
+async function setLimits(st) {
+  let auto = await api("GET", "/limits/auto");
+  const c = auto.computer, sizes = st.renew_sizes;
+  const pick = (name, v, on, title, text) => `<label><input type="radio" name="${name}" value="${v}" ${on ? "checked" : ""}><div><b>${title}</b><span class="muted small">${text}</span></div></label>`;
+  const days = 'type="number" min="0" max="3650" required';
   $("#tab").innerHTML = `<form id="lim"><div class="card"><h2>What each user gets</h2><p class="muted small">These are the normal limits. You can give one user more or less in Users. Admins have no limits.</p>
       ${switchRow("user_create", st.user_create, "Users can make their own servers", "When it's off, only admins make servers and give them to users.")}
-      <div class="form-grid">${field("max_servers", "Servers", "at most", st.max_servers, 'type="number" min="0" max="10000"')}
+      <div class="choice">${pick("la", "", !st.limits_auto, "I pick the numbers", "The same limits until you change them")}${pick("la", "1", st.limits_auto, "Auto", "The panel divides what this computer has")}</div>
+      <div id="l-own"><div class="form-grid">${field("max_servers", "Servers", "at most", st.max_servers, 'type="number" min="0" max="10000"')}
         ${field("max_memory_mb", "Memory", "in MB, for all of a user's servers together", st.max_memory_mb, 'type="number" min="0"')}
-        ${field("max_cpu", "Processor", "in %, for all together. 100 is one core.", st.max_cpu, 'type="number" min="0"')}</div>
+        ${field("max_cpu", "Processor", "in %, for all together. 100 is one core.", st.max_cpu, 'type="number" min="0"')}
+        ${field("max_disk_gb", "Disk", "in GB, for files and backups together. 0 is no limit.", Math.round((st.max_disk_mb / 1024) * 100) / 100, 'type="number" min="0" step="0.01"')}</div></div>
+      <div id="l-auto"><div class="form-grid">${field("auto_users", "Users who share this computer", "", st.auto_users, 'type="number" min="1" max="1000"')}</div>
+        <div class="kv" id="l-sum"></div>
+        <p class="muted small">This computer has ${gb(c.memory_mb)} of memory, ${c.cpus} ${c.cpus === 1 ? "core" : "cores"} and ${gb(c.disk_room_mb)} of disk for servers. A part of each stays free for the system and other apps, like CasaOS. The numbers change only when the computer or the number of users does.</p>
+        <button type="button" class="btn-sm" id="l-take">Use these, but let me change them</button></div>
+      ${auto.strict_disks ? `<p class="muted small">Linux itself holds the disk limit, for the game, uploads and backups. A full server can't write any more. Nothing is deleted.</p>` : `<div class="note warn small"><b>The disk limit isn't strict on this computer.</b> The panel measures every half minute and stops a server that's over its limit, so it can go over for a moment. Closed disks don't work here: ${esc(auto.why_not_strict || "unknown")}.</div>`}
       <div class="form-grid">${field("p0", "Ports from", "- the numbers users' servers can use", st.user_ports[0], 'type="number" min="1024" max="65535"')}${field("p1", "Ports to", "", st.user_ports[1], 'type="number" min="1024" max="65535"')}</div></div>
     <div class="card"><h2>Renewing</h2><p class="muted small">A user presses Renew to keep their server. This frees the memory of servers nobody uses any more. Admins' own servers never have to be renewed.</p>
-      ${field("renew_days", "Renew every", "days. 0 turns renewing off.", st.renew_days, 'type="number" min="0" max="3650"')}
+      <div class="choice">${pick("ra", "", !st.renew_auto, "The same for every server", "You pick the number of days")}${pick("ra", "1", st.renew_auto, "Auto", "Big servers renew sooner, small ones later")}</div>
+      <div id="r-own">${field("renew_days", "Renew every", "days. 0 turns renewing off.", st.renew_days, days)}</div>
+      <div id="r-auto"><div class="form-grid">${field("rs0", "Small server", `days. Under ${auto.small_below}%.`, sizes[0], days)}${field("rs1", "Middle-sized server", `days. ${auto.small_below} to ${auto.middle_below - 1}%.`, sizes[1], days)}${field("rs2", "Big server", `days. ${auto.middle_below}% or more.`, sizes[2], days)}</div>
+        <p class="muted small">The percentage is a server's part of this computer: the average of its memory, processor and disk. 0 days means that it never has to be renewed.</p></div>
+      <p class="muted small">A change counts from each server's next renewal. Nobody loses time they already have.</p>
       <p style="margin:4px 0 8px"><b>When a server isn't renewed in time</b></p>
-      <div class="choice"><label><input type="radio" name="act" value="keep" ${st.expired_action === "keep" ? "checked" : ""}><div><b>Stop it and keep its files</b><span class="muted small">It can be renewed and started again later</span></div></label>
-        <label><input type="radio" name="act" value="delete" ${st.expired_action === "delete" ? "checked" : ""}><div><b>Stop it, then delete it</b><span class="muted small">Its files and backups are gone for good</span></div></label></div>
+      <div class="choice">${pick("act", "keep", st.expired_action === "keep", "Stop it and keep its files", "It can be renewed and started again later")}${pick("act", "delete", st.expired_action === "delete", "Stop it, then delete it", "Its files and backups are gone for good")}</div>
       <div id="l-del"><div class="note warn small"><b>Deleted servers can't be brought back.</b> Users see the day their server will be deleted. Servers that are stopped already get the full time from the moment you save.</div>
         ${field("delete_after_days", "Delete it after", "days without a renewal", st.delete_after_days, 'type="number" min="0" max="3650"')}</div></div>
     <div class="save-bar"><button class="btn-primary">Save</button></div></form>`;
-  const f = $("#lim");
-  const del = () => ($("#l-del").style.display = f.act.value === "delete" ? "" : "none");
-  $$("[name=act]", f).forEach((r) => (r.onchange = del)); del();
+  const f = $("#lim"), show = (id, on) => ($(id).style.display = on ? "" : "none"), n = (k) => Number(f[k].value) || 0;
+  const sum = () => { const l = auto.limits; $("#l-sum").innerHTML = `<div><span>Servers</span>${l.servers}</div><div><span>Memory</span>${gb(l.memory_mb)}</div><div><span>Processor</span>${coresText(l.cpu)}</div><div><span>Disk</span>${gb(l.disk_mb)}</div>`; };
+  const draw = () => { show("#l-own", !f.la.value); show("#l-auto", f.la.value); show("#r-own", !f.ra.value); show("#r-auto", f.ra.value); show("#l-del", f.act.value === "delete"); };
+  $$("[type=radio]", f).forEach((r) => (r.onchange = draw)); draw(); sum();
+  // Saved Auto numbers stay as they are, also when the disk filled up a bit since.
+  if (st.limits_auto) { auto.limits = { servers: st.max_servers, memory_mb: st.max_memory_mb, cpu: st.max_cpu, disk_mb: st.max_disk_mb }; sum(); }
+  f.auto_users.oninput = async () => { const v = n("auto_users"); if (v < 1) return; const a = await run(() => api("GET", "/limits/auto?users=" + v)); if (a && v === n("auto_users")) { auto = a; sum(); } };
+  $("#l-take").onclick = () => { const l = auto.limits; f.max_servers.value = l.servers; f.max_memory_mb.value = l.memory_mb; f.max_cpu.value = l.cpu; f.max_disk_gb.value = l.disk_mb / 1024; f.la.value = ""; draw(); };
   f.onsubmit = async (e) => {
     e.preventDefault();
-    const n = (k) => Number(f[k].value) || 0;
     if (f.act.value === "delete" && st.expired_action !== "delete" && !(await confirmBox("Delete servers that aren't renewed?", `A user's server is stopped when its time is up. ${n("delete_after_days")} days later the panel deletes it with its files and backups, and nobody can bring it back.`, "Yes, delete them"))) return;
-    if (await saveSettings({ user_create: f.user_create.checked, max_servers: n("max_servers"), max_memory_mb: n("max_memory_mb"), max_cpu: n("max_cpu"), user_ports: [n("p0"), n("p1")], renew_days: n("renew_days"), expired_action: f.act.value, delete_after_days: n("delete_after_days") })) pageSettings("limits");
+    const body = { user_create: f.user_create.checked, limits_auto: !!f.la.value, user_ports: [n("p0"), n("p1")], renew_auto: !!f.ra.value, expired_action: f.act.value, delete_after_days: n("delete_after_days") };
+    Object.assign(body, f.la.value ? { auto_users: n("auto_users") } : { max_servers: n("max_servers"), max_memory_mb: n("max_memory_mb"), max_cpu: n("max_cpu"), max_disk_mb: Math.round(n("max_disk_gb") * 1024) });
+    Object.assign(body, f.ra.value ? { renew_sizes: [n("rs0"), n("rs1"), n("rs2")] } : { renew_days: n("renew_days") });
+    if (await saveSettings(body)) pageSettings("limits");
   };
 }
 
@@ -584,7 +651,7 @@ async function setAbout() {
   const sys = state.sys || {}, d = sys.docker || {};
   const draw = (v) => {
     $("#tab").innerHTML = (v ? aboutCard(v) : "") + `<div class="card"><h2>This computer</h2><div class="kv"><div><span>Processor</span>${esc(sys.arch)}, ${d.cpus || "?"} cores</div><div><span>Memory</span>${fmtBytes(sys.memory_total)}</div><div><span>Docker</span>${esc(d.version || "Not answering")}</div>
-      <div><span>Limits it can hold</span>${d.memory_limit && d.cpu_limit ? "Memory and processor" : d.version ? "Not all, see Servers" : "-"}</div></div></div>`;
+      <div><span>Disk</span>${sys.disk ? `${fmtBytes(sys.disk.free)} free of ${fmtBytes(sys.disk.total)}` : "-"}</div><div><span>Limits it can hold</span>${d.memory_limit && d.cpu_limit ? `Memory and processor${sys.disk && sys.disk.strict ? ", and disk" : ". Disk isn't strict"}` : d.version ? "Not all, see Servers" : "-"}</div></div></div>`;
     if ($("#check-update")) $("#check-update").onclick = async () => { $("#check-update").disabled = true; draw(await loadVersion(true)); if ($("#side-foot")) $("#side-foot").innerHTML = footHtml(); };
   };
   draw(await loadVersion());
@@ -696,7 +763,7 @@ function gameEditor(g = GAME_START, from = "") {
 
 // ---------- a game server's settings ----------
 async function tabGameConfig(s) {
-  const [d, r, owner] = await Promise.all([s.game_missing ? null : api("GET", `/servers/${s.id}/game`), room({ memory_mb: s.memory_mb, cpu: s.cpu_limit }), ownerField(s.owner)]);
+  const [d, r, owner] = await Promise.all([s.game_missing ? null : api("GET", `/servers/${s.id}/game`), roomFor(s), ownerField(s.owner)]);
   const g = d && d.game;
   $("#tab").innerHTML = `${g ? `<div class="card"><h2>${esc(g.name)} settings</h2><form id="gs"><div class="form-grid">${gameFields(g, (f) => d.values[f.name], true)[0]}
         ${g.ports.slice(1).map((p) => field("p:" + p.id, `Port: ${p.name}`, p.protocol.toUpperCase(), d.ports[p.id], 'type="number" min="1024" max="65535"')).join("")}</div>${gameFields(g, (f) => d.values[f.name], true)[1]}
@@ -715,7 +782,7 @@ function commonConfig(s, r, owner, portHelp, extra = "") {
   const bot = s.edition === "bot", least = bot ? 64 : s.game ? s.game.memory.min_mb : 512;
   return `<div class="card"><h2>${bot ? "Bot" : "Server"} settings</h2><form id="cfg">
       <div class="form-grid">${field("name", "Name", "", s.name, 'maxlength="60" required')}${field("port", bot ? "Web page port" : "Port", bot ? "- only for a bot with a web page. It gets the number in the PORT variable." : portHelp, s.port || "", `type="number" min="1024" max="65535" ${bot ? 'placeholder="None"' : ""}`)}</div>
-      ${powerFields(r, s.memory_mb, s.cpu_limit, least)}
+      ${powerFields(r, s.memory_mb, s.cpu_limit, least, s.disk_limit)}
       ${extra}${owner}
       <details class="more"><summary>More options</summary>
         ${field("more_ports", "More open ports", "- for plugins like a web map. Numbers with commas, 10 at most.", s.more_ports.join(", "), `class="mono" placeholder="8123"`)}
@@ -739,7 +806,7 @@ function bindCommon(s, r, more = () => ({})) {
   bindSlides(f, r);
   f.onsubmit = async (e) => {
     e.preventDefault();
-    const body = { name: f.elements.name.value, port: num("port"), memory_mb: num("memory_mb"), cpu_limit: num("cpu"), more_ports: f.more_ports.value.split(/[\s,]+/).filter(Boolean).map(Number), stop_command: f.stop_command.value, autostart_delay: num("autostart_delay"), shutdown_timeout: num("shutdown_timeout") || 60,
+    const body = { name: f.elements.name.value, port: num("port"), memory_mb: num("memory_mb"), cpu_limit: num("cpu"), disk_limit: diskMb(f), more_ports: f.more_ports.value.split(/[\s,]+/).filter(Boolean).map(Number), stop_command: f.stop_command.value, autostart_delay: num("autostart_delay"), shutdown_timeout: num("shutdown_timeout") || 60,
       ignored_exit_codes: f.ignored_exit_codes.value, auto_start: f.auto_start.checked, crash_detection: f.crash_detection.checked, show_on_status: f.show_on_status.checked, ...more(f, num) };
     if (body.more_ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) return toast("More open ports: write numbers with commas", true);
     if (f.log_days) body.log_days = num("log_days");

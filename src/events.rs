@@ -29,6 +29,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("leave", "Player left"),
     ("install", "Server installed or updated"),
     ("renew", "Server must be renewed soon"),
+    ("disk", "Server's disk is almost full"),
     ("expired", "Server stopped or deleted because it wasn't renewed"),
 ];
 

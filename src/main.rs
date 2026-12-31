@@ -11,6 +11,7 @@ mod bots;
 mod cli;
 mod curseforge;
 mod discord;
+mod disks;
 mod docker;
 mod error;
 mod events;
@@ -72,10 +73,10 @@ impl Deref for AppState {
 
 impl Inner {
     pub fn server_dir(&self, id: &str) -> PathBuf {
-        self.data_dir.join("servers").join(id)
+        disks::own_disk(&self.data_dir, id).map(|d| d.join("files")).unwrap_or_else(|| self.data_dir.join("servers").join(id))
     }
     pub fn backup_dir(&self, id: &str) -> PathBuf {
-        self.data_dir.join("backups").join(id)
+        disks::own_disk(&self.data_dir, id).map(|d| d.join("backups")).unwrap_or_else(|| self.data_dir.join("backups").join(id))
     }
     pub fn server(&self, id: &str) -> error::ApiResult<store::ServerConfig> {
         self.store.read(|d| d.servers.iter().find(|s| s.id == id).cloned()).ok_or_else(|| error::AppError::not_found("No such server"))
@@ -87,7 +88,7 @@ impl Inner {
     }
     /// For work on a server's files. See jail.rs.
     pub fn jail(&self, cfg: &store::ServerConfig) -> jail::Jail {
-        jail::Jail::new(cfg.uid, docker::full_path(&self.server_dir(&cfg.id)))
+        jail::Jail { server: Some(cfg.id.clone()), ..jail::Jail::new(cfg.uid, docker::full_path(&self.server_dir(&cfg.id))) }
     }
     /// Host CPU %, used and total memory bytes.
     pub fn host_stats(&self) -> (f32, u64, u64) {
@@ -176,6 +177,7 @@ pub fn router(state: AppState) -> Router {
         .route("/branding/icon", post(api::upload_icon).delete(api::remove_icon))
         .route("/servers/{id}/game", get(games::settings).put(games::save_settings))
         .route("/servers/{id}/renew", post(limits::renew))
+        .route("/limits/auto", get(limits::preview))
         .route("/servers/{id}/variables", get(bots::variables).put(bots::save_variables))
         .route("/servers/{id}/clone", post(api::clone_server))
         .route("/webhooks", get(api::list_webhooks).post(api::add_webhook))
@@ -349,6 +351,10 @@ async fn panel() {
         }
     };
     let _ = STATE.set(state.clone());
+    // Before anything touches a server's files.
+    let st = state.clone();
+    let _ = tokio::task::spawn_blocking(move || disks::start(&st)).await;
+    limits::see_computer(&state).await;
     games::load(&state);
     let (crash_tx, crash_rx) = tokio::sync::mpsc::unbounded_channel();
     state.manager.set_crash_sender(crash_tx);
@@ -368,6 +374,7 @@ async fn panel() {
     background::start(state.clone(), crash_rx);
     tokio::spawn(limits::keep_time(state.clone()));
     tokio::spawn(ports::watch_other_apps());
+    tokio::spawn(disks::watch(state.clone()));
     events::start(state.clone());
     discord::start(state.clone());
     extensions::start_all(&state);

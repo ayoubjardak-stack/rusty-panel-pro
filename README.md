@@ -2,7 +2,7 @@
 <h1 align="center">Rusty Panel Pro <sup>beta</sup></h1>
 <p align="center">Game servers in their own containers, for you and the people you share them with.</p>
 
-Rusty Panel Pro is a web panel for a Linux computer. The panel is a normal app on the system, written in Rust. Every server it makes runs in its own Docker container, with a limit on memory and processor.
+Rusty Panel Pro is a web panel for a Linux computer. The panel is a normal app on the system, written in Rust. Every server it makes runs in its own Docker container, with a limit on memory, processor and disk.
 
 It's a separate app from [Rusty Panel](https://github.com/ayoubjardak-stack/rusty-panel). It can run on the same computer as CasaOS, Rusty Panel and Crafty: the panel uses port 8742, the installer picks another one when that's taken, and new servers skip every port that another program or Docker app has, also when that app is off.
 
@@ -26,8 +26,8 @@ It installs Docker and Docker Compose when they're missing, starts the panel and
 
 ## What it does
 
-- **Users and limits.** Each user makes their own servers, inside the number of servers, memory and processor that you give them. A user can't see or reach another user's server.
-- **Renewing.** A user's server stops after 3 days unless they press Renew. You choose the number of days, and what happens to a server that isn't renewed: it stops and keeps its files, or it's deleted later. Admins' servers never have to be renewed.
+- **Users and limits.** Each user makes their own servers, inside the number of servers, memory, processor and disk that you give them. Pick the numbers yourself, or let the panel divide what the computer has. A user can't see or reach another user's server.
+- **Renewing.** A user's server stops after 3 days unless they press Renew. You choose the number of days, or Auto: big servers renew sooner and small ones later. You also choose what happens to a server that isn't renewed: it stops and keeps its files, or it's deleted later. Admins' servers never have to be renewed.
 - **Games.** Minecraft Java and Bedrock are built in, with plugins, mods and proxies. [Rust and Palworld](games) are extensions that the panel downloads from GitHub. You can [make one for another game](docs/GAMES.md) with three small text files.
 - **Bots.** Discord bots and other programs in Python, Node.js, Rust, Go or Java. You can switch them off.
 - **Your own look.** Change the name, the icon, the theme, the colours, the texts, or write your own CSS.
@@ -54,7 +54,13 @@ The panel runs as root, because it has to talk to Docker, so keep its admin acco
 - The panel handles a server's files as that server's user, so a file that points somewhere else leads nowhere.
 - The game's own scripts run inside the container, never on the computer itself.
 
-There's no limit on disk space yet, so a user can fill the disk. Give accounts to people you trust with that.
+## How the disk limit works
+
+A server with a disk limit gets a disk of its own: one file, `/var/lib/rusty-panel-pro/disks/<id>.img`, with its files and backups in it. Linux holds the limit, whoever writes: the game, an upload or a backup. The file only takes the space that's really used, and it works on ext4, XFS, Btrfs and other disks. A full server gets a clear message, and nothing is deleted. While the panel runs, the files are in `/var/lib/rusty-panel-pro/disks/<id>/files`.
+
+Where Linux doesn't allow this, like in most LXC containers, the limit isn't strict: the panel measures every half minute and stops a server that's over it. Admin settings, Limits and renewals, says which of the two your computer does.
+
+A panel that was installed before 0.1.0-beta.2 has no disk limit until you pick one there.
 
 This is a beta. Keep backups somewhere else too.
 

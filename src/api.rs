@@ -26,7 +26,7 @@ fn server_json(st: &AppState, cfg: &ServerConfig) -> Value {
     };
     let mut v = json!({
         "bot_main": cfg.bot_main,
-        "cpu_limit": cfg.cpu, "more_ports": cfg.more_ports, "ports": cfg.ports,
+        "cpu_limit": cfg.cpu, "disk_limit": cfg.disk_mb, "disk": crate::disks::usage(st, cfg), "more_ports": cfg.more_ports, "ports": cfg.ports,
         "game": game.as_ref().map(|g| crate::games::public(g)), "game_missing": cfg.edition == Edition::Game && game.is_none(),
         "discord": cfg.discord,
         "id": cfg.id, "name": cfg.name, "edition": cfg.edition, "flavor": cfg.flavor, "version": cfg.version,
@@ -77,6 +77,7 @@ pub struct NewServer {
     memory_mb: Option<u32>,
     /// 100 is one core.
     cpu: Option<u32>,
+    disk_mb: Option<u32>,
     /// Admins: the user it's for. Empty keeps it for the admins.
     #[serde(default)]
     owner: String,
@@ -121,7 +122,7 @@ pub fn register(st: &AppState, cfg: &mut ServerConfig) -> ApiResult<()> {
         }
         cfg.uid = d.new_uid();
         cfg.expires_at = None;
-        crate::limits::set_expiry(d, cfg, now);
+        crate::limits::set_expiry(d, cfg, None, now);
         d.servers.push(cfg.clone());
         Ok(())
     })??;
@@ -132,8 +133,32 @@ pub fn register(st: &AppState, cfg: &mut ServerConfig) -> ApiResult<()> {
     Ok(())
 }
 
+/// How much disk a new server gets when nobody said: what a user has left, up to a normal amount.
+pub fn normal_disk(st: &AppState, cfg: &ServerConfig, asked: Option<u32>) -> ApiResult<u32> {
+    let mb = asked.unwrap_or_else(|| {
+        st.store.read(|d| match crate::limits::limited_owner(d, cfg).map(|u| (crate::limits::allowed(d, u).disk_mb, crate::limits::used(d, &u.id, Some(&cfg.id)).disk_mb)) {
+            Some((max, used)) if max > 0 => max.saturating_sub(used).clamp(crate::disks::LEAST_MB, crate::games::normal_disk(&cfg.flavor)),
+            _ => 0,
+        })
+    });
+    check_disk(mb)?;
+    Ok(mb)
+}
+
+fn check_disk(mb: u32) -> ApiResult<()> {
+    if mb != 0 && !(crate::disks::LEAST_MB..=crate::disks::MOST_MB).contains(&mb) {
+        return Err(AppError::bad(format!("A disk limit is {} MB or more", crate::disks::LEAST_MB)));
+    }
+    Ok(())
+}
+
 /// Do something with a new server's files. When it fails, the server is taken away again.
 pub async fn fill<T: Send + 'static>(st: &AppState, cfg: &ServerConfig, f: impl FnOnce(&std::path::Path) -> ApiResult<T> + Send + 'static) -> ApiResult<T> {
+    let rt = st.manager.get(cfg);
+    if let Err(e) = crate::disks::ready(st, cfg, move |l| rt.push(l)).await {
+        let _ = erase(st, cfg, true).await;
+        return Err(AppError::from(format!("The server's disk couldn't be made: {e}")));
+    }
     match st.jail(cfg).sync(f).await {
         Ok(Ok(v)) => Ok(v),
         other => {
@@ -225,6 +250,7 @@ pub async fn create_server(State(st): State<AppState>, user: AuthUser, Json(n): 
     let mut cfg = ServerConfig::new(name, edition, flavor.clone(), version, 0, memory);
     cfg.owner = owner;
     cfg.cpu = n.cpu.unwrap_or(0).min(100_000);
+    cfg.disk_mb = normal_disk(&st, &cfg, n.disk_mb)?;
     if let Some(g) = &game {
         cfg.port = match n.port {
             Some(p) => p,
@@ -283,6 +309,12 @@ pub fn start_install_with(st: &AppState, cfg: ServerConfig, version: String, plu
     rt.set_status(Status::Installing);
     let st = st.clone();
     tokio::spawn(async move {
+        let say = rt.clone();
+        if let Err(e) = crate::disks::ready(&st, &cfg, move |l| say.push(l)).await {
+            rt.push(format!("[Panel] Install stopped: {e}"));
+            rt.set_status(Status::Stopped);
+            return;
+        }
         let dir = st.server_dir(&cfg.id);
         let installed_before = (cfg.edition == Edition::Game && cfg.version != "latest") || dir.join("server.jar").exists() || dir.join("bedrock_server").exists() || dir.join("libraries").exists() || dir.join("pumpkin").exists();
         if cfg.backup_before_update && installed_before {
@@ -364,6 +396,7 @@ pub struct ServerUpdate {
     /// Admins: the user it belongs to. Empty is the admins themselves.
     owner: Option<String>,
     cpu_limit: Option<u32>,
+    disk_limit: Option<u32>,
     more_ports: Option<Vec<u16>>,
     name: Option<String>,
     port: Option<u16>,
@@ -411,6 +444,9 @@ pub async fn update_server(State(st): State<AppState>, user: AuthUser, Path(id):
         for p in list {
             crate::ports::check(&st, *p, Some(&id), &had, admin)?;
         }
+    }
+    if let Some(mb) = u.disk_limit {
+        check_disk(mb)?;
     }
     if u.owner.is_some() {
         user.require_admin()?;
@@ -504,6 +540,9 @@ pub async fn update_server(State(st): State<AppState>, user: AuthUser, Path(id):
                 s.owner = o;
                 s.expires_at = None;
             }
+        }
+        if let Some(v) = u.disk_limit {
+            s.disk_mb = v;
         }
         if let Some(c) = u.cpu_limit {
             s.cpu = c.min(100_000);
@@ -602,18 +641,30 @@ pub async fn update_server(State(st): State<AppState>, user: AuthUser, Path(id):
             s.proxy_everyone_server = v;
         }
         let before = &d.servers[at];
+        // It becomes a user's, who has a limit, and nobody picked a number.
+        if copy.disk_mb == 0 && before.disk_mb == 0 {
+            if let Some(u) = crate::limits::limited_owner(d, &copy) {
+                let (max, used) = (crate::limits::allowed(d, u).disk_mb, crate::limits::used(d, &u.id, Some(&id)).disk_mb);
+                if max > 0 {
+                    copy.disk_mb = max.saturating_sub(used).clamp(crate::disks::LEAST_MB, crate::games::normal_disk(&copy.flavor));
+                }
+            }
+        }
         // Making it smaller always works, also when the owner is over a limit that was lowered.
-        if copy.memory_mb > before.memory_mb || copy.cpu > before.cpu || copy.owner != before.owner || (copy.cpu == 0 && before.cpu != 0) {
+        if copy.memory_mb > before.memory_mb || copy.cpu > before.cpu || copy.disk_mb > before.disk_mb || copy.owner != before.owner || (copy.cpu == 0 && before.cpu != 0) || (copy.disk_mb == 0 && before.disk_mb != 0) {
             crate::limits::fits(d, &copy).map_err(AppError::bad)?;
         }
         let mine = crate::ports::of(&copy);
         if d.servers.iter().any(|s| s.id != id && crate::ports::of(s).iter().any(|p| mine.contains(p))) {
             return Err(AppError::conflict("Another server uses one of those ports"));
         }
-        crate::limits::set_expiry(d, &mut copy, now);
+        let before = before.clone();
+        crate::limits::set_expiry(d, &mut copy, Some(&before), now);
         d.servers[at] = copy.clone();
         Ok(copy)
     })??;
+    // More room is there at once. Less waits for the next start.
+    crate::disks::grow_now(&st, &cfg).await;
     Ok(Json(server_json(&st, &cfg)))
 }
 
@@ -667,6 +718,8 @@ pub async fn erase(st: &AppState, cfg: &ServerConfig, backups: bool) -> ApiResul
     if cfg.net > 0 {
         crate::docker::forget_network(cfg.net).await;
     }
+    let (s, i) = (st.clone(), id.clone());
+    tokio::task::spawn_blocking(move || crate::disks::erase(&s, &i, backups)).await??;
     let mut gone = vec![st.server_dir(id), st.notes_dir(id), st.data_dir.join("passwd").join(cfg.uid.to_string())];
     if backups {
         gone.push(st.backup_dir(id));
@@ -959,6 +1012,7 @@ pub async fn install_upload(State(st): State<AppState>, user: AuthUser, Path(id)
     if cfg.edition == Edition::Game {
         return Err(AppError::bad("Upload files for this server in Files"));
     }
+    let room = crate::disks::room(&st, &cfg)?;
     let (c, r) = (cfg.clone(), rt.clone());
     let result = st
         .jail(&cfg)
@@ -967,12 +1021,12 @@ pub async fn install_upload(State(st): State<AppState>, user: AuthUser, Path(id)
             let staging = dir.join(".upload");
             let _ = std::fs::remove_dir_all(&staging);
             let work = async {
-                let saved = crate::files::save_multipart(&staging, mp).await?;
+                let saved = crate::files::save_multipart(&staging, mp, room).await?;
                 if r.status() != Status::Stopped {
                     return Err(AppError::conflict("Stop the server before installing new server files"));
                 }
                 if c.edition == Edition::Bot {
-                    return crate::bots::place_upload(&saved, &dir).map(|n| n.to_string());
+                    return crate::bots::place_upload(&saved, &dir, room).map(|n| n.to_string());
                 }
                 let file = saved.first().ok_or_else(|| AppError::bad("Pick a file to upload"))?;
                 r.set_status(Status::Installing);
@@ -1240,7 +1294,8 @@ pub async fn system(State(st): State<AppState>, user: AuthUser) -> Json<Value> {
         let s = &d.settings;
         v["user_ports"] = json!([s.user_ports.0, s.user_ports.1]);
         v["may_create"] = json!(user.is_admin() || s.user_create);
-        v["renewals"] = json!({ "days": user.0.renew_days.unwrap_or(s.renew_days), "action": s.expired_action, "delete_after_days": s.delete_after_days });
+        v["computer"] = json!(d.computer);
+        v["renewals"] = json!({ "days": user.0.renew_days.unwrap_or(s.renew_days), "sizes": (s.renew_auto && user.0.renew_days.is_none()).then_some(s.renew_sizes), "action": s.expired_action, "delete_after_days": s.delete_after_days });
         if !user.is_admin() {
             v["limits"] = json!({ "max": crate::limits::allowed(d, &user.0), "used": crate::limits::used(d, &user.0.id, None) });
         }
@@ -1254,8 +1309,13 @@ pub async fn system(State(st): State<AppState>, user: AuthUser) -> Json<Value> {
             Ok(h) => v["docker"] = json!(h),
             Err(e) => v["docker_error"] = json!(e.to_string()),
         }
-        let given = st.store.read(|d| d.servers.iter().fold((0u64, 0u64), |a, s| (a.0 + s.memory_mb as u64, a.1 + s.cpu as u64)));
-        v["given"] = json!({ "memory_mb": given.0, "cpu": given.1 });
+        let given = st.store.read(|d| d.servers.iter().fold((0u64, 0u64, 0u64), |a, s| (a.0 + s.memory_mb as u64, a.1 + s.cpu as u64, a.2 + s.disk_mb as u64)));
+        v["given"] = json!({ "memory_mb": given.0, "cpu": given.1, "disk_mb": given.2 });
+        if let Some((all, free)) = crate::disks::space(&st.data_dir) {
+            v["disk"] = json!({ "total": all, "free": free, "strict": crate::disks::strict(), "why_not": crate::disks::why_not() });
+        }
+        // A panel from before there were disk limits starts without one, until the owner picks it.
+        v["no_disk_limit"] = json!(st.store.read(|d| d.settings.max_disk_mb == 0 && d.users.iter().any(|u| u.role != crate::store::Role::Admin && u.max_disk_mb.is_none())));
     }
     Json(v)
 }
@@ -1281,8 +1341,8 @@ fn settings_json(s: &Settings) -> Value {
     json!({
         "panel_name": s.panel_name, "theme": s.theme, "accent": s.accent, "themes": THEMES,
         "corners": s.corners, "announcement": s.announcement, "login_message": s.login_message, "footer_text": s.footer_text, "custom_css": s.custom_css, "icon": s.icon,
-        "user_create": s.user_create, "max_servers": s.max_servers, "max_memory_mb": s.max_memory_mb, "max_cpu": s.max_cpu,
-        "renew_days": s.renew_days, "expired_action": s.expired_action, "delete_after_days": s.delete_after_days, "user_ports": [s.user_ports.0, s.user_ports.1],
+        "user_create": s.user_create, "max_servers": s.max_servers, "max_memory_mb": s.max_memory_mb, "max_cpu": s.max_cpu, "max_disk_mb": s.max_disk_mb, "limits_auto": s.limits_auto, "auto_users": s.auto_users,
+        "renew_days": s.renew_days, "renew_auto": s.renew_auto, "renew_sizes": s.renew_sizes, "expired_action": s.expired_action, "delete_after_days": s.delete_after_days, "user_ports": [s.user_ports.0, s.user_ports.1],
         "bots_enabled": s.bots_enabled, "hidden_types": s.hidden_types, "stores": s.stores,
         "default_memory_mb": s.default_memory_mb, "max_backups": s.max_backups,
         "bedrock_catalog": s.bedrock_catalog,
@@ -1317,7 +1377,12 @@ pub struct SettingsBody {
     max_servers: Option<u32>,
     max_memory_mb: Option<u32>,
     max_cpu: Option<u32>,
+    max_disk_mb: Option<u32>,
+    limits_auto: Option<bool>,
+    auto_users: Option<u32>,
     renew_days: Option<u32>,
+    renew_auto: Option<bool>,
+    renew_sizes: Option<[u32; 3]>,
     expired_action: Option<String>,
     delete_after_days: Option<u32>,
     user_ports: Option<(u16, u16)>,
@@ -1376,6 +1441,15 @@ pub async fn put_settings(State(st): State<AppState>, user: AuthUser, Json(b): J
     if b.max_servers.map(|n| n > 10_000).unwrap_or(false) || b.max_memory_mb.map(|n| n > MAX_MEMORY).unwrap_or(false) || b.max_cpu.map(|n| n > 100_000).unwrap_or(false) {
         return Err(AppError::bad("That limit is too big"));
     }
+    if let Some(mb) = b.max_disk_mb {
+        check_disk(mb)?;
+    }
+    if b.auto_users.map(|n| !(1..=1000).contains(&n)).unwrap_or(false) {
+        return Err(AppError::bad("Pick 1 to 1000 users"));
+    }
+    if b.renew_sizes.iter().flatten().any(|n| *n > 3650) {
+        return Err(AppError::bad("Pick 0 to 3650 days"));
+    }
     if b.user_ports.map(|(a, z)| a < 1024 || a >= z).unwrap_or(false) {
         return Err(AppError::bad("The port range starts at 1024 or higher, and ends higher than it starts"));
     }
@@ -1385,7 +1459,7 @@ pub async fn put_settings(State(st): State<AppState>, user: AuthUser, Json(b): J
             return Err(AppError::bad(format!("'{}' needs a name and a GitHub repo written as owner/repo", c.name)));
         }
     }
-    let s = st.store.write(|d| {
+    st.store.write(|d| {
         if let Some(c) = b.bedrock_catalog {
             d.settings.bedrock_catalog = c;
         }
@@ -1419,10 +1493,22 @@ pub async fn put_settings(State(st): State<AppState>, user: AuthUser, Json(b): J
         if b.delete_after_days.map(|n| n < s.delete_after_days).unwrap_or(false) {
             s.delete_since = chrono::Utc::now().timestamp();
         }
-        for (to, new) in [(&mut s.max_servers, b.max_servers), (&mut s.max_memory_mb, b.max_memory_mb), (&mut s.max_cpu, b.max_cpu), (&mut s.renew_days, b.renew_days), (&mut s.delete_after_days, b.delete_after_days)] {
+        for (to, new) in [(&mut s.max_servers, b.max_servers), (&mut s.max_memory_mb, b.max_memory_mb), (&mut s.max_cpu, b.max_cpu), (&mut s.max_disk_mb, b.max_disk_mb), (&mut s.auto_users, b.auto_users), (&mut s.renew_days, b.renew_days), (&mut s.delete_after_days, b.delete_after_days)] {
             if let Some(v) = new {
                 *to = v;
             }
+        }
+        if let Some(v) = b.renew_auto {
+            s.renew_auto = v;
+        }
+        if let Some(v) = b.renew_sizes {
+            s.renew_sizes = v;
+        }
+        if let Some(v) = b.limits_auto {
+            if v && !s.limits_auto {
+                s.auto_for.clear();
+            }
+            s.limits_auto = v;
         }
         if let Some(v) = b.user_create {
             s.user_create = v;
@@ -1437,9 +1523,10 @@ pub async fn put_settings(State(st): State<AppState>, user: AuthUser, Json(b): J
             }
             s.expired_action = a;
         }
-        d.settings.clone()
     })?;
-    Ok(Json(settings_json(&s)))
+    // Auto limits, and disks for servers that had no limit yet.
+    crate::limits::see_computer(&st).await;
+    Ok(Json(settings_json(&st.store.read(|d| d.settings.clone()))))
 }
 
 // ---------- metrics ----------
@@ -1781,8 +1868,8 @@ fn looks_like_server(dir: &std::path::Path) -> Option<Edition> {
 
 /// Unpack an imported server's zip in its folder, and get its files ready. Runs as the server's user.
 /// Returns its edition and notes for the console.
-fn unpack_import(zip: std::fs::File, dir: &std::path::Path, edition: Option<Edition>, flavor: &str) -> ApiResult<(Edition, Vec<String>)> {
-    crate::backups::unzip_into(zip, dir).map_err(|e| AppError::bad(format!("That isn't a zip of a server folder ({e})")))?;
+fn unpack_import(zip: std::fs::File, dir: &std::path::Path, edition: Option<Edition>, flavor: &str, most: u64) -> ApiResult<(Edition, Vec<String>)> {
+    crate::backups::unzip_into(zip, dir, most).map_err(|e| AppError::bad(format!("That isn't a zip of a server folder ({e})")))?;
     // If the zip holds one folder with everything in it, use what's inside that folder.
     let top: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
     if top.len() == 1 && top[0].path().is_dir() && looks_like_server(dir).is_none() {
@@ -1831,8 +1918,10 @@ fn write_ports(cfg: &ServerConfig, dir: &std::path::Path) -> ApiResult<()> {
 pub async fn import_server(State(st): State<AppState>, user: AuthUser, mut mp: axum::extract::Multipart) -> ApiResult<Json<Value>> {
     owner_for(&st, &user, "")?;
     let (mut f, admin) = (std::collections::HashMap::new(), user.is_admin());
+    // The zip can't be bigger than the disk this user has left. Zips are smaller than what's in them.
+    let mut room = st.store.read(|d| if admin { u64::MAX } else { match crate::limits::allowed(d, &user.0).disk_mb { 0 => u64::MAX, max => max.saturating_sub(crate::limits::used(d, &user.0.id, None).disk_mb) as u64 * 1024 * 1024 } });
     // An open file without a name: gone by itself, whatever happens next.
-    let mut zip = None;
+    let (mut zip, mut too_big) = (None, false);
     while let Some(mut field) = mp.next_field().await.map_err(|e| AppError::bad(e.to_string()))? {
         let what = field.name().unwrap_or_default().to_string();
         if what == "file" {
@@ -1841,7 +1930,15 @@ pub async fn import_server(State(st): State<AppState>, user: AuthUser, mut mp: a
             let mut out = tokio::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).await?;
             std::fs::remove_file(&path)?;
             while let Some(chunk) = field.chunk().await.map_err(|e| AppError::bad(e.to_string()))? {
-                out.write_all(&chunk).await?;
+                // The rest is still read, because a browser only shows the reason once it has sent everything.
+                too_big = too_big || chunk.len() as u64 > room;
+                if !too_big {
+                    room -= chunk.len() as u64;
+                    out.write_all(&chunk).await?;
+                }
+            }
+            if too_big {
+                return Err(AppError::bad("That zip is bigger than the disk this account has left"));
             }
             out.flush().await?;
             out.rewind().await?;
@@ -1862,11 +1959,12 @@ pub async fn import_server(State(st): State<AppState>, user: AuthUser, mut mp: a
     let mut cfg = ServerConfig::new(check_name(&get("name"))?, edition.unwrap_or(Edition::Java), if edition == Some(Edition::Bedrock) { "bedrock".into() } else { flavor }, "imported".into(), 0, memory);
     cfg.owner = owner_for(&st, &user, &get("owner"))?;
     cfg.cpu = get("cpu").parse().unwrap_or(0).min(100_000);
+    cfg.disk_mb = normal_disk(&st, &cfg, get("disk_mb").parse().ok())?;
     type_allowed(&st, cfg.edition, &cfg.flavor)?;
     pick_ports(&st, &mut cfg, get("port").parse().ok(), None, admin)?;
     register(&st, &mut cfg)?;
     let c = cfg.clone();
-    let (found, notes) = fill(&st, &cfg, move |dir| unpack_import(zip, dir, edition, &c.flavor)).await?;
+    let (found, notes) = fill(&st, &cfg, move |dir| unpack_import(zip, dir, edition, &c.flavor, if c.disk_mb == 0 { u64::MAX } else { c.disk_mb as u64 * 1024 * 1024 })).await?;
     if found != cfg.edition {
         // It turned out to be a Bedrock server, which has other ports.
         cfg.edition = found;
@@ -1936,6 +2034,10 @@ async fn copy_files(st: &AppState, from: &ServerConfig, to: &ServerConfig, skip:
 
 /// Make a copy of a stopped server, with its files, config and schedules, on a new port.
 pub async fn clone_server(State(st): State<AppState>, user: AuthUser, Path(id): Path<String>, Json(b): Json<CloneBody>) -> ApiResult<Json<Value>> {
+    crate::backups::to_the_end(make_clone(st, user, id, b)).await?
+}
+
+async fn make_clone(st: AppState, user: AuthUser, id: String, b: CloneBody) -> ApiResult<Json<Value>> {
     user.require_server(&id)?;
     let src = st.server(&id)?;
     let admin = user.is_admin();
@@ -1987,6 +2089,14 @@ pub async fn clone_server(State(st): State<AppState>, user: AuthUser, Path(id): 
         j.id = uuid::Uuid::new_v4().to_string();
     }
     register(&st, &mut cfg)?;
+    let made = {
+        let rt = st.manager.get(&cfg);
+        crate::disks::ready(&st, &cfg, move |l| rt.push(l)).await
+    };
+    if let Err(e) = made {
+        let _ = erase(&st, &cfg, true).await;
+        return Err(AppError::from(e));
+    }
     let n = match copy_files(&st, &src, &cfg, if cfg.edition == Edition::Bot { crate::bots::REBUILT } else { &[] }).await {
         Ok(n) => n,
         Err(e) => {

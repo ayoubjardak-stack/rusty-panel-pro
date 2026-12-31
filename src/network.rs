@@ -87,6 +87,7 @@ pub async fn create(State(st): State<AppState>, user: AuthUser, Json(n): Json<Ne
     let memory = n.memory_mb.unwrap_or_else(|| st.store.read(|d| d.settings.default_memory_mb)).clamp(512, api::MAX_MEMORY);
     // Shared fairly between the three, inside the user's limit.
     let cpu = if user.is_admin() { 0 } else { st.store.read(|d| crate::limits::allowed(d, &user.0).cpu.saturating_sub(crate::limits::used(d, &user.0.id, None).cpu)) / 3 };
+    let disk = if user.is_admin() { 0 } else { st.store.read(|d| crate::limits::allowed(d, &user.0).disk_mb.saturating_sub(crate::limits::used(d, &user.0.id, None).disk_mb)) / 3 };
     let mut made: Vec<ServerConfig> = Vec::new();
     for (role, name) in ROLES.iter().zip(&names) {
         let proxy = *role == "proxy";
@@ -95,6 +96,7 @@ pub async fn create(State(st): State<AppState>, user: AuthUser, Json(n): Json<Ne
         let mut cfg = ServerConfig::new(name.clone(), Edition::Java, flavor.into(), version.into(), port, memory);
         cfg.owner = owner.clone();
         cfg.cpu = cpu;
+        cfg.disk_mb = disk;
         if let Err(e) = api::register(&st, &mut cfg) {
             for c in &made {
                 let _ = api::erase(&st, c, true).await;

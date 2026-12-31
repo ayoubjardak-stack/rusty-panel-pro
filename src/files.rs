@@ -110,7 +110,9 @@ pub struct WriteBody {
 }
 
 pub async fn write(State(st): State<AppState>, user: AuthUser, AxPath(id): AxPath<String>, Json(b): Json<WriteBody>) -> ApiResult<Json<serde_json::Value>> {
-    open(&st, &user, &id)?
+    let jail = open(&st, &user, &id)?;
+    crate::disks::room(&st, &st.server(&id)?)?;
+    jail
         .sync(move |root| {
             let p = safe_join(root, &b.path)?;
             if p == root {
@@ -162,10 +164,19 @@ async fn send_file(file: tokio::fs::File, name: &str) -> ApiResult<Response> {
         .into_response())
 }
 
-/// Save every file in a multipart upload into `dir`. Returns the saved paths.
-pub async fn save_multipart(dir: &Path, mut mp: Multipart) -> ApiResult<Vec<PathBuf>> {
+/// Save every file in a multipart upload into `dir`, up to `room` bytes. Returns the saved paths.
+pub async fn save_multipart(dir: &Path, mut mp: Multipart, room: u64) -> ApiResult<Vec<PathBuf>> {
+    let saved = save_fields(dir, &mut mp, room).await;
+    if saved.is_err() {
+        // A browser only shows the reason once it has sent everything.
+        while let Ok(Some(_)) = mp.next_field().await {}
+    }
+    saved
+}
+
+async fn save_fields(dir: &Path, mp: &mut Multipart, room: u64) -> ApiResult<Vec<PathBuf>> {
     std::fs::create_dir_all(dir)?;
-    let mut saved = Vec::new();
+    let (mut saved, mut took) = (Vec::new(), 0u64);
     while let Some(mut field) = mp.next_field().await.map_err(|e| AppError::bad(e.to_string()))? {
         let Some(name) = field.file_name().map(String::from) else { continue };
         let name = Path::new(&name.replace('\\', "/")).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -177,20 +188,33 @@ pub async fn save_multipart(dir: &Path, mut mp: Multipart) -> ApiResult<Vec<Path
             std::fs::remove_file(&dest)?;
         }
         let mut f = tokio::fs::File::create(&dest).await?;
-        while let Some(chunk) = field.chunk().await.map_err(|e| AppError::bad(e.to_string()))? {
-            f.write_all(&chunk).await?;
+        let work = async {
+            while let Some(chunk) = field.chunk().await.map_err(|e| AppError::bad(e.to_string()))? {
+                took += chunk.len() as u64;
+                if took > room {
+                    return Err(AppError::new(axum::http::StatusCode::INSUFFICIENT_STORAGE, "That doesn't fit on this server's disk. Delete files or backups, or get a bigger disk limit."));
+                }
+                f.write_all(&chunk).await?;
+            }
+            f.flush().await?;
+            Ok(())
+        };
+        if let Err(e) = work.await {
+            // Half a file is no use, and it takes room.
+            let _ = std::fs::remove_file(&dest);
+            return Err(e);
         }
-        f.flush().await?;
         saved.push(dest);
     }
     Ok(saved)
 }
 
 pub async fn upload(State(st): State<AppState>, user: AuthUser, AxPath(id): AxPath<String>, Query(q): Query<PathQuery>, mp: Multipart) -> ApiResult<Json<serde_json::Value>> {
-    open(&st, &user, &id)?
-        .run(move |root| async move {
+    let jail = open(&st, &user, &id)?;
+    let room = crate::disks::room(&st, &st.server(&id)?)?;
+    jail.run(move |root| async move {
             let dir = safe_join(&root, &q.path)?;
-            let saved = save_multipart(&dir, mp).await?;
+            let saved = save_multipart(&dir, mp, room).await?;
             Ok(Json(serde_json::json!({ "saved": saved.len() })))
         })
         .await?
