@@ -103,6 +103,7 @@ function promptBox(title, label, value = "") {
 // ---------- routing ----------
 const routes = [
   [/^#\/login$/, pageLogin],
+  [/^#\/register$/, pageRegister],
   [/^#\/setup$/, pageSetup],
   [/^#\/status$/, pageStatus],
   [/^#\/?$/, () => pageDashboard()],
@@ -119,14 +120,14 @@ const routes = [
 async function router() {
   clearPage();
   const hash = location.hash || "#/";
-  if (!["#/login", "#/setup", "#/status"].includes(hash) && !state.me) {
+  if (!["#/login", "#/register", "#/setup", "#/status"].includes(hash) && !state.me) {
     try {
       const s = await api("GET", "/setup", undefined, { quiet401: true });
       if (s.needs_setup) { location.hash = "#/setup"; return; }
       state.me = await api("GET", "/me", undefined, { quiet401: true });
     } catch { location.hash = "#/login"; return; }
   }
-  if (state.me && state.me.disclaimer_needed && !["#/login", "#/setup", "#/status"].includes(hash)) {
+  if (state.me && state.me.disclaimer_needed && !["#/login", "#/register", "#/setup", "#/status"].includes(hash)) {
     if (!(await showDisclaimer())) return;
   }
   for (const [re, fn] of routes) {
@@ -316,24 +317,39 @@ function showDisclaimer() {
 }
 
 // ---------- login and setup ----------
-function authPage(title, sub, button, submit) {
+// kind: "in" to sign in, "new" for somebody's own account, "first" for the panel's first admin.
+function authPage(kind, title, sub, button, submit) {
+  const r = state.look.register || {}, mail = r.gmail_only ? "Gmail" : "email";
+  const links = kind === "in" ? `${r.on ? `<div class="or"><span>New here?</span></div><a class="btn auth-wide" href="#/register">Create an account</a>` : ""}<p class="muted small auth-links"><a href="#/status">Server status</a></p>`
+    : kind === "new" ? `<p class="muted small auth-links">Have an account already? <a href="#/login">Sign in</a></p>` : "";
   $("#app").innerHTML = `<div class="center-page"><div class="card auth-card">
     <div class="brand">${brandHtml()}</div>
-    <h2>${esc(title)}</h2><p class="muted">${esc(sub)}</p>${button === "Sign in" && state.look.login_message ? `<div class="note small">${esc(state.look.login_message)}</div>` : ""}
+    <h2>${esc(title)}</h2><p class="muted">${esc(sub)}</p>${kind !== "first" && state.look.login_message ? `<div class="note small">${esc(state.look.login_message)}</div>` : ""}
     <form id="f">
-      <label><span>Username</span><input name="username" autocomplete="username" required></label>
-      <label><span>Password</span><input name="password" type="password" autocomplete="${button === "Sign in" ? "current-password" : "new-password"}" required></label>
-      ${button !== "Sign in" ? `<label><span>Password again</span><input name="password2" type="password" autocomplete="new-password" required></label>` : ""}
-      <button class="btn-primary" style="width:100%;justify-content:center">${esc(button)}</button>
-    </form>${button === "Sign in" ? `<p class="muted small" style="text-align:center;margin:14px 0 0"><a href="#/status">Server status</a></p>` : ""}</div>${footerHtml()}</div>`;
+      <label><span>Username${kind === "in" && r.on ? ` or ${mail}` : ""}</span><input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" ${kind === "in" ? "" : 'maxlength="32"'} required autofocus></label>
+      ${kind === "new" ? `<label><span>${r.gmail_only ? "Gmail address" : "Email address"}</span><input name="email" type="email" autocomplete="email" maxlength="254" placeholder="${r.gmail_only ? "you@gmail.com" : "you@example.com"}" required><small class="muted">Only you and this panel's admins see it. Don't use your ${r.gmail_only ? "Gmail" : "email"} password here.</small></label>` : ""}
+      <label><span>Password${kind === "in" ? "" : " - 8 letters or more"}</span><input name="password" type="password" autocomplete="${kind === "in" ? "current-password" : "new-password"}" ${kind === "in" ? "" : 'minlength="8"'} required></label>
+      ${kind !== "in" ? `<label><span>Password again</span><input name="password2" type="password" autocomplete="new-password" required></label>` : ""}
+      <button class="btn-primary auth-wide">${esc(button)}</button>
+    </form>${links}</div>${footerHtml()}</div>`;
   $("#f").onsubmit = async (e) => {
     e.preventDefault();
-    const f = Object.fromEntries(new FormData(e.target));
+    const f = Object.fromEntries(new FormData(e.target)), b = $("#f .btn-primary");
     if (f.password2 !== undefined && f.password !== f.password2) return toast("The passwords don't match", true);
+    b.disabled = true;
     const me = await run(() => submit(f));
+    b.disabled = false;
     if (me && me.need_code) return codeStep(f, submit);
+    if (me && me.waiting) return waitingStep(f.username);
     if (me) { state.me = me; location.hash = "#/dashboard"; }
   };
+}
+function waitingStep(name) {
+  const card = $(".auth-card");
+  card.querySelector("h2").textContent = "Your account is made";
+  card.querySelector("p.muted").innerHTML = `Now an admin of this panel has to let you in. After that, sign in as <b>${esc(name)}</b> with your password.`;
+  $("#f").outerHTML = `<a class="btn btn-primary auth-wide" href="#/login">Back to sign in</a>`;
+  $(".auth-links", card).remove(); $(".note", card)?.remove();
 }
 function codeStep(f, submit) {
   const card = $(".auth-card");
@@ -350,10 +366,19 @@ function codeStep(f, submit) {
 }
 async function pageLogin() {
   try { const s = await api("GET", "/setup"); if (s.needs_setup) { location.hash = "#/setup"; return; } } catch {}
-  authPage("Sign in", "Sign in to run your game servers.", "Sign in", (f) => api("POST", "/login", { username: f.username, password: f.password, code: f.code }, { quiet401: true }));
+  await loadLook();
+  authPage("in", "Sign in", "Sign in to run your game servers.", "Sign in", (f) => api("POST", "/login", { username: f.username, password: f.password, code: f.code }, { quiet401: true }));
+}
+// Somebody makes their own account, when the admin allows that.
+async function pageRegister() {
+  await loadLook();
+  const r = state.look.register;
+  if (!r || !r.on) { location.hash = "#/login"; return; }
+  authPage("new", "Create an account", r.approve ? "An admin lets you in after you sign up." : "Then you can make your own game servers.", "Create account",
+    (f) => api("POST", "/register", { username: f.username, email: f.email, password: f.password }));
 }
 async function pageSetup() {
-  authPage("Welcome to " + state.look.panel_name, "Create the first admin account. You can add more users later.", "Create admin",
+  authPage("first", "Welcome to " + state.look.panel_name, "Create the first admin account. You can add more users later.", "Create admin",
     (f) => api("POST", "/setup", { username: f.username, password: f.password }));
 }
 
@@ -1402,6 +1427,10 @@ async function pageAccount() {
     <label><span>New password</span><input name="new" type="password" autocomplete="new-password" minlength="8" required></label>
     <label><span>New password again</span><input name="new2" type="password" autocomplete="new-password" minlength="8" required></label>
     <button class="btn-primary">Change password</button></form></div>
+    <div class="card"><h2>Your email</h2><form id="em"><p class="muted small">Only you and this panel's admins see it. The panel doesn't send any mail. You can sign in with it instead of your username.</p>
+    <label><span>Email address</span><input name="email" type="email" autocomplete="email" maxlength="254" value="${esc(me.email)}" required></label>
+    <label><span>Your password</span><input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="btn-primary">Save email</button></form></div>
     <div class="card"><h2>Two-factor sign-in</h2>
       ${me.two_factor
         ? `<div class="note small">On. Signing in asks for a code from your authenticator app.</div>
@@ -1417,6 +1446,11 @@ async function pageAccount() {
     const f = e.target;
     if (f.new.value !== f.new2.value) return toast("The new passwords don't match", true);
     if (await run(() => api("POST", "/me/password", { current: f.current.value, new: f.new.value }), "Password changed")) f.reset();
+  };
+  $("#em").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = e.target;
+    if (await run(() => api("POST", "/me/email", { email: f.email.value, password: f.password.value }), "Email saved")) pageAccount();
   };
   if ($("#tf-on")) $("#tf-on").onclick = twoFactorModal;
   if ($("#tf-off")) $("#tf-off").onsubmit = async (e) => {

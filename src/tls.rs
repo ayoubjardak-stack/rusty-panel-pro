@@ -183,7 +183,7 @@ pub async fn serve(listener: tokio::net::TcpListener, app: axum::Router, tls: Ar
     use hyper_util::service::TowerToHyperService;
     tokio::pin!(shutdown);
     loop {
-        let (stream, _peer) = tokio::select! {
+        let (stream, peer) = tokio::select! {
             _ = &mut shutdown => break,
             r = listener.accept() => match r {
                 Ok(s) => s,
@@ -201,10 +201,10 @@ pub async fn serve(listener: tokio::net::TcpListener, app: axum::Router, tls: Ar
             let mut first = [0u8; 1];
             let peeked = tokio::time::timeout(std::time::Duration::from_secs(15), stream.peek(&mut first)).await;
             if !matches!(peeked, Ok(Ok(1))) {
-                tracing::debug!("connection from {_peer} sent nothing: {peeked:?}");
+                tracing::debug!("connection from {peer} sent nothing: {peeked:?}");
                 return;
             }
-            tracing::debug!("connection from {_peer}, first byte {:#04x}", first[0]);
+            tracing::debug!("connection from {peer}, first byte {:#04x}", first[0]);
             if first[0] == 0x16 {
                 // A TLS handshake.
                 let acceptor = tokio_rustls::TlsAcceptor::from(tls.current());
@@ -215,7 +215,7 @@ pub async fn serve(listener: tokio::net::TcpListener, app: axum::Router, tls: Ar
                         return;
                     }
                 };
-                let svc = TowerToHyperService::new(app);
+                let svc = TowerToHyperService::new(app.layer(axum::Extension(axum::extract::ConnectInfo(peer))));
                 let _ = Builder::new(TokioExecutor::new()).serve_connection_with_upgrades(TokioIo::new(tls_stream), svc).await;
             } else {
                 // Plain HTTP: send the browser to the same address over HTTPS.

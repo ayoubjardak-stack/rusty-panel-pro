@@ -366,3 +366,9 @@ textarea { width: 100%; box-sizing: border-box; }
 .renews { margin: 0 0 14px; }
 .renews .ico { width: 15px; height: 15px; vertical-align: -3px; }
 .renews:empty { display: none; }
+
+/* making an account */
+.auth-wide { width: 100%; justify-content: center; } .auth-links { text-align: center; margin: 14px 0 0; } .auth-card label small { display: block; margin-top: 6px; font-size: 12px; line-height: 1.4; }
+.or { display: flex; align-items: center; gap: 12px; margin: 18px 0 12px; color: var(--muted); font-size: 13px; } .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.nav .count { margin-left: auto; min-width: 20px; padding: 1px 6px; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-size: 12px; font-weight: 700; text-align: center; }
+.wait-row { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); flex-wrap: wrap; } .wait-who { flex: 1; min-width: 180px; overflow-wrap: anywhere; } .wait-who span { display: block; }

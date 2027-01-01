@@ -31,6 +31,7 @@ mod ops;
 mod poggit;
 mod ports;
 mod proxy;
+mod register;
 mod runtime;
 mod sandbox;
 mod store;
@@ -133,11 +134,15 @@ pub fn router(state: AppState) -> Router {
         .route("/appearance", get(api::appearance))
         .route("/status", get(api::public_status))
         .route("/login", post(auth::login))
+        .route("/register", post(register::register).layer(DefaultBodyLimit::max(16 * 1024)))
         .route("/logout", post(auth::logout))
         .route("/me", get(auth::me))
         .route("/me/password", post(auth::change_password))
         .route("/me/disclaimer", post(auth::accept_disclaimer))
         .route("/users", get(auth::list_users).post(auth::create_user))
+        .route("/me/email", post(register::change_email))
+        .route("/users/waiting", axum::routing::delete(register::refuse_all))
+        .route("/users/{id}/approve", post(register::approve))
         .route("/users/{id}", put(auth::update_user).delete(auth::delete_user))
         .route("/system", get(api::system))
         .route("/version", get(update::version))
@@ -339,7 +344,7 @@ async fn panel() {
     let server = tokio::spawn(async move {
         match tls {
             Some(t) => tls::serve(listener, front, t, shutdown).await,
-            None => axum::serve(listener, front).with_graceful_shutdown(shutdown).await.expect("panel server"),
+            None => axum::serve(listener, front.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(shutdown).await.expect("panel server"),
         }
     });
 

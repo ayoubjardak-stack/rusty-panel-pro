@@ -108,7 +108,7 @@ function footerHtml() {
 async function shell(active, html) {
   const [servers, ext, sys] = await Promise.all([api("GET", "/servers").catch(() => []), api("GET", "/extensions/pages").catch(() => ({ pages: [] })), api("GET", "/system").catch(() => ({}))]);
   state.servers = servers; state.extPages = ext.pages; state.sys = sys;
-  const link = (key, icon, label, href = "#/" + key) => `<a href="${href}" class="${active === key ? "active" : ""}">${icon ? ico(icon) : ""}<span class="ellip">${esc(label)}</span></a>`;
+  const link = (key, icon, label, href = "#/" + key, count = 0) => `<a href="${href}" class="${active === key ? "active" : ""}">${icon ? ico(icon) : ""}<span class="ellip">${esc(label)}</span>${count ? `<span class="count" title="Waiting for you">${count}</span>` : ""}</a>`;
   const serverLink = (s) => `<a href="#/server/${s.id}" class="${active === s.id ? "active" : ""}"><span class="dot ${s.status}"></span><span class="ellip">${esc(s.name)}</span></a>`;
   const own = isAdmin() ? servers.filter((s) => !s.owner || s.owner === state.me.id) : servers;
   const others = servers.length - own.length;
@@ -119,7 +119,7 @@ async function shell(active, html) {
       ${sys.may_create ? `<button class="btn-primary new-big" id="nav-create">${ico("plus")} New server</button>` : ""}
       <nav class="nav">
         ${link("dashboard", "home", "Servers")}
-        ${isAdmin() ? link("users", "users", "Users") + link("extensions", "puzzle", "Games and extensions") + link("settings", "gear", "Admin settings") + link("audit", "list", "Activity") : ""}
+        ${isAdmin() ? link("users", "users", "Users", "#/users", sys.waiting) + link("extensions", "puzzle", "Games and extensions") + link("settings", "gear", "Admin settings") + link("audit", "list", "Activity") : ""}
         ${link("account", "key", "My account")}
         ${state.extPages.map((x) => link("ext:" + x.id, "puzzle", x.name, "#/extension/" + esc(x.id))).join("")}
         ${own.length ? `<div class="nav-title">${others ? "Your servers" : "Jump to"}</div>${own.slice(0, 40).map(serverLink).join("")}` : ""}
@@ -166,6 +166,7 @@ function hostAlerts(sys) {
       ? `On a Raspberry Pi, add <span class="mono">cgroup_enable=memory cgroup_memory=1</span> to the end of the line in <span class="mono">/boot/firmware/cmdline.txt</span> and restart it.` : "Your Linux needs a kernel with processor limits (CFS quota)."} Your own servers do start.`);
   }
   const link = `<a href="#/settings/limits">Limits and renewals</a>`;
+  if (sys.waiting) out.push(`<b>${sys.waiting === 1 ? "Somebody wants an account" : `${sys.waiting} people want an account`} on this panel.</b> Let them in, or say no, in <a href="#/users">Users</a>.`);
   if (sys.no_disk_limit) out.push(`<b>Your users have no disk limit yet, so one of them could fill this computer.</b> Pick one, or let the panel do it, in ${link}.`);
   if (sys.disk && !sys.disk.strict && sys.given.disk_mb) out.push(`<b>Disk limits aren't strict on this computer.</b> The panel measures every half minute and stops a server that's over its limit, so it can go over for a moment. It can't make closed disks here: ${esc(sys.disk.why_not || "unknown")}.`);
   if (sys.disk && sys.disk.free < 2147483648) out.push(`<b>This computer has only ${fmtBytes(sys.disk.free)} of disk free.</b> Delete old backups or other files, or servers stop saving.`);
@@ -405,15 +406,29 @@ async function newDetails(kind, { g, java, bedrock }) {
 // ---------- users ----------
 async function pageUsers() {
   if (!isAdmin()) { location.hash = "#/"; return; }
-  const [users, st] = await Promise.all([api("GET", "/users"), api("GET", "/settings")]);
+  const [all, st] = await Promise.all([api("GET", "/users"), api("GET", "/settings")]);
+  const users = all.filter((u) => !u.waiting), waiting = all.filter((u) => u.waiting);
   await shell("users", `<div class="page-head"><div><h1>Users</h1><div class="muted">Each user gets their own servers, inside the limits you set.</div></div><button class="btn-primary" id="u-new">${ico("plus")} Add user</button></div>
+    ${waiting.length ? `<div class="card"><div class="card-head"><h2>Waiting for you</h2>${waiting.length > 1 ? `<button class="btn-sm btn-quiet" id="w-none">Say no to all</button>` : ""}</div>
+      <p class="muted small">They made an account on the sign-in page. They can't do anything until you let them in. Nobody checked that the email is really theirs.</p>
+      ${waiting.map((u) => `<div class="wait-row"><span class="avatar">${esc(u.username[0].toUpperCase())}</span><div class="wait-who"><b>${esc(u.username)}</b><span class="muted small">${esc(u.email)} &middot; ${fmtDate(u.created)}</span></div><div class="row"><button class="btn-sm btn-primary" data-yes="${u.id}">Let in</button><button class="btn-sm btn-quiet" data-no="${u.id}">Say no</button></div></div>`).join("")}</div>` : ""}
     <div class="s-grid">${users.map((u) => `<article class="s-card u-card"><div class="s-main"><span class="avatar big">${esc(u.username[0].toUpperCase())}</span><div class="s-text"><div class="s-name ellip">${esc(u.username)}${u.id === state.me.id ? ` <span class="muted small">(you)</span>` : ""}</div>
-        <div class="s-sub">${u.role === "admin" ? "Admin: no limits" : "User"}${u.two_factor ? " &middot; two-factor on" : ""}</div></div></div>
+        <div class="s-sub">${u.role === "admin" ? "Admin: no limits" : "User"}${u.two_factor ? " &middot; two-factor on" : ""}</div>${u.email ? `<div class="s-sub ellip" title="${esc(u.email)}">${esc(u.email)}</div>` : ""}</div></div>
       ${u.max ? `<div class="u-meters">${meter("Servers", u.used.servers, u.max.servers, `${u.used.servers} of ${u.max.servers}`)}${meter("Memory", u.used.memory_mb, u.max.memory_mb, `${gb(u.used.memory_mb)} of ${gb(u.max.memory_mb)}`)}${meter("Processor", u.used.cpu, u.max.cpu, `${u.used.cpu / 100} of ${coresText(u.max.cpu)}`)}${meter("Disk", u.used.disk_mb, u.max.disk_mb, u.max.disk_mb ? `${gb(u.used.disk_mb)} of ${gb(u.max.disk_mb)}` : "No limit")}</div>
       <div class="muted small">${st.renew_auto && u.limits.renew_days == null ? "Renews by each server's size" : renewDays(u, st) ? `Renews every ${renewDays(u, st)} ${renewDays(u, st) === 1 ? "day" : "days"}` : "Never has to renew"}</div>` : ""}
       <div class="s-foot"><div class="muted small">Since ${esc(new Date(u.created * 1000).toLocaleDateString())}</div><div class="row"><button class="btn-sm" data-edit="${u.id}">Edit</button>${u.id !== state.me.id ? `<button class="btn-sm btn-quiet" data-del="${u.id}">Delete</button>` : ""}</div></div></article>`).join("")}</div>`);
   $("#crumb").textContent = "Users";
   $("#u-new").onclick = () => userModal(null, st);
+  $$("[data-yes]").forEach((b) => (b.onclick = async () => { b.disabled = true; await run(() => api("POST", `/users/${b.dataset.yes}/approve`), "They can sign in now"); pageUsers(); }));
+  $$("[data-no]").forEach((b) => (b.onclick = async () => {
+    const u = waiting.find((x) => x.id === b.dataset.no);
+    if (!(await confirmBox(`Say no to ${u.username}?`, "Their account is deleted. They can ask again while people can create accounts.", "Say no"))) return;
+    await run(() => api("DELETE", "/users/" + u.id), "Account deleted"); pageUsers();
+  }));
+  if ($("#w-none")) $("#w-none").onclick = async () => {
+    if (!(await confirmBox(`Say no to all ${waiting.length}?`, "Their accounts are deleted. Users you let in before stay.", "Say no to all"))) return;
+    await run(() => api("DELETE", "/users/waiting"), "Accounts deleted"); pageUsers();
+  };
   $$("[data-edit]").forEach((b) => (b.onclick = () => userModal(users.find((u) => u.id === b.dataset.edit), st)));
   $$("[data-del]").forEach((b) => (b.onclick = () => deleteUser(users.find((u) => u.id === b.dataset.del))));
 }
@@ -443,7 +458,8 @@ async function userModal(u, st) {
   const shared = state.servers.filter((s) => !u || s.owner !== u.id);
   const m = modal(`<h2>${u ? "Edit " + esc(u.username) : "Add a user"}</h2><form id="uf">
     <div class="form-grid">${u ? "" : `<label><span><b>Username</b></span><input name="username" required autocomplete="off"></label>`}
-    <label><span><b>${u ? "New password</b> &nbsp;- leave empty to keep it" : "Password</b> &nbsp;- 8 letters or more"}</span><input name="password" type="password" autocomplete="new-password" ${u ? "" : "required"} minlength="8"></label></div>
+    <label><span><b>${u ? "New password</b> &nbsp;- leave empty to keep it" : "Password</b> &nbsp;- 8 letters or more"}</span><input name="password" type="password" autocomplete="new-password" ${u ? "" : "required"} minlength="8"></label>
+    <label><span><b>Email</b> &nbsp;- only admins and the user see it</span><input name="email" type="email" maxlength="254" autocomplete="off" value="${esc(u ? u.email : "")}" placeholder="Can stay empty"></label></div>
     <div class="choice"><label><input type="radio" name="role" value="user" ${!u || u.role === "user" ? "checked" : ""}><div><b>User</b><span class="muted small">Has their own servers, with limits</span></div></label>
       <label><input type="radio" name="role" value="admin" ${u && u.role === "admin" ? "checked" : ""}><div><b>Admin</b><span class="muted small">Can do everything, with no limits</span></div></label></div>
     <div id="u-user"><h3>Limits</h3><p class="muted small" style="margin-top:-6px">Leave one empty to use the panel's normal limit.</p><div class="form-grid">
@@ -465,7 +481,7 @@ async function userModal(u, st) {
   f.onsubmit = async (e) => {
     e.preventDefault();
     const n = (k) => (f[k].value === "" ? null : Number(f[k].value));
-    const body = { role: f.role.value, servers: $$("input[name=srv]:checked", f).map((c) => c.value), permissions: $$("input[name=perm]:checked", f).map((c) => c.value),
+    const body = { role: f.role.value, email: f.email.value, servers: $$("input[name=srv]:checked", f).map((c) => c.value), permissions: $$("input[name=perm]:checked", f).map((c) => c.value),
       limits: { max_servers: n("max_servers"), max_memory_mb: n("max_memory_mb"), max_cpu: n("max_cpu"), max_disk_mb: n("max_disk_gb") === null ? null : Math.round(n("max_disk_gb") * 1024), renew_days: n("renew_days") } };
     if (f.reset2fa && f.reset2fa.checked) body.reset_2fa = true;
     if (f.password.value) body.password = f.password.value;
@@ -477,7 +493,7 @@ async function userModal(u, st) {
 // ---------- admin settings ----------
 const ACCENTS = [["#f0803c", "Rust"], ["#f2b33d", "Gold"], ["#4fb477", "Green"], ["#2bb5b8", "Teal"], ["#4f8df5", "Blue"], ["#8b6cf6", "Purple"], ["#e264a8", "Pink"], ["#e5534b", "Red"]];
 const THEME_NAMES = { midnight: "Midnight", slate: "Slate", forest: "Forest", grape: "Grape", amoled: "Black", light: "Light", sand: "Sand", auto: "Like the device" };
-const SETTINGS_TABS = [["look", "Look"], ["limits", "Limits and renewals"], ["types", "Server types"], ["servers", "Servers"], ["links", "Connections"], ["https", "HTTPS"], ["about", "About"]];
+const SETTINGS_TABS = [["look", "Look"], ["accounts", "New accounts"], ["limits", "Limits and renewals"], ["types", "Server types"], ["servers", "Servers"], ["links", "Connections"], ["https", "HTTPS"], ["about", "About"]];
 const field = (name, label, help, value, attrs = "") => `<label><span><b>${esc(label)}</b>${help ? ` &nbsp;${esc(help)}` : ""}</span><input name="${name}" value="${esc(value)}" ${attrs}></label>`;
 const switchRow = (name, on, label, help = "") => `<label class="switch-row"><input type="checkbox" name="${name}" ${on ? "checked" : ""}><span class="switch"></span><span class="switch-text"><b>${esc(label)}</b>${help ? `<span class="muted small">${esc(help)}</span>` : ""}</span></label>`;
 
@@ -488,7 +504,7 @@ async function pageSettings(tab = "look") {
   await shell("settings", `<div class="page-head"><h1>Admin settings</h1></div>
     <div class="tabs">${SETTINGS_TABS.map(([k, l]) => `<a href="#/settings/${k}" class="${k === tab ? "active" : ""}">${l}</a>`).join("")}</div><div id="tab"></div>`);
   $("#crumb").textContent = "Admin settings";
-  await { look: setLook, limits: setLimits, types: setTypes, servers: setServers, links: setLinks, https: setHttps, about: setAbout }[tab](st);
+  await { look: setLook, accounts: setAccounts, limits: setLimits, types: setTypes, servers: setServers, links: setLinks, https: setHttps, about: setAbout }[tab](st);
 }
 const saveSettings = (body, msg = "Saved") => run(() => api("PUT", "/settings", body), msg);
 
@@ -526,6 +542,35 @@ function setLook(st) {
   f.onsubmit = async (e) => {
     e.preventDefault();
     if (await saveSettings({ panel_name: f.panel_name.value, theme, accent, corners, announcement: f.announcement.value, login_message: f.login_message.value, footer_text: f.footer_text.value, custom_css: f.custom_css.value }, "Look saved")) { await loadLook(); pageSettings("look"); }
+  };
+}
+
+function setAccounts(st) {
+  const each = [`${st.max_servers} ${st.max_servers === 1 ? "server" : "servers"}`, `${gb(st.max_memory_mb)} of memory`, coresText(st.max_cpu).replace("No limit", "no processor limit"), st.max_disk_mb ? `${gb(st.max_disk_mb)} of disk` : "no disk limit"];
+  $("#tab").innerHTML = `<form id="acc"><div class="card"><h2>Creating accounts</h2>
+      ${switchRow("register_on", st.register_on, "People can create an account", "Puts a Create an account button on the sign-in page. When it's off, only admins add users.")}
+      <div id="a-more">
+        ${switchRow("register_approve", st.register_approve, "I let each new account in first", "They wait in Users until an admin says yes. When it's off, they can use the panel at once.")}
+        ${switchRow("register_gmail_only", st.register_gmail_only, "Gmail addresses only", "When it's off, any email address is fine.")}
+        ${field("register_max", "Most users on this panel", "- no new accounts after that", st.register_max, 'type="number" min="1" max="10000" required')}
+        <div class="note small">Each new user gets ${esc(each.slice(0, -1).join(", "))} and ${esc(each.at(-1))}. Change that in <a href="#/settings/limits">Limits and renewals</a>.</div>
+        <div class="note warn small" id="a-open"></div>
+        <p class="muted small">The panel doesn't send mail, so nobody checks that an email really belongs to the person who typed it. One address can have one account, and one place can make 3 accounts an hour.</p>
+      </div></div>
+    <div class="save-bar"><button class="btn-primary">Save</button></div></form>`;
+  const f = $("#acc");
+  const draw = () => {
+    $("#a-more").style.display = f.register_on.checked ? "" : "none";
+    const risks = [];
+    if (!f.register_approve.checked) risks.push("<b>Anyone who can open this panel can run programs on this computer</b>, inside containers and your limits. Keep the switch above on if your panel is open to the internet.");
+    if (!st.max_disk_mb) risks.push(`<b>There's no disk limit</b>, so one user could fill this computer. Pick one in <a href="#/settings/limits">Limits and renewals</a>.`);
+    $("#a-open").innerHTML = risks.join("<br>"); $("#a-open").style.display = risks.length ? "" : "none";
+  };
+  ["register_on", "register_approve"].forEach((k) => (f[k].onchange = draw)); draw();
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const on = f.register_on.checked;
+    if (await saveSettings({ register_on: on, register_approve: f.register_approve.checked, register_gmail_only: f.register_gmail_only.checked, register_max: Number(f.register_max.value) }, on ? "People can create an account now" : "Only admins add users now")) pageSettings("accounts");
   };
 }
 

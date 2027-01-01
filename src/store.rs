@@ -50,6 +50,12 @@ pub struct User {
     pub disclaimer: u32,
     pub id: String,
     pub username: String,
+    /// As the user or an admin typed it. Nobody checked it, and only they see it.
+    #[serde(default)]
+    pub email: String,
+    /// Made on the sign-in page, and no admin has said yes yet: they can't sign in.
+    #[serde(default)]
+    pub waiting: bool,
     pub password_hash: String,
     pub role: Role,
     /// Servers a normal user may manage (admins can manage all).
@@ -430,6 +436,19 @@ pub struct Settings {
     #[serde(default = "default_ports")]
     pub user_ports: (u16, u16),
 
+    // ---- New accounts ----
+    /// People can create an account on the sign-in page.
+    #[serde(default)]
+    pub register_on: bool,
+    /// Those accounts wait until an admin says yes.
+    #[serde(default = "yes")]
+    pub register_approve: bool,
+    #[serde(default = "yes")]
+    pub register_gmail_only: bool,
+    /// No new accounts once the panel has this many users.
+    #[serde(default = "default_register_max")]
+    pub register_max: u32,
+
     // ---- What can be made ----
     #[serde(default = "yes")]
     pub bots_enabled: bool,
@@ -493,6 +512,9 @@ fn default_max_memory() -> u32 {
 fn default_max_cpu() -> u32 {
     200
 }
+fn default_register_max() -> u32 {
+    50
+}
 fn default_auto_users() -> u32 {
     4
 }
@@ -555,6 +577,10 @@ impl Default for Settings {
             delete_after_days: default_delete_after(),
             delete_since: 0,
             user_ports: default_ports(),
+            register_on: false,
+            register_approve: true,
+            register_gmail_only: true,
+            register_max: default_register_max(),
             bots_enabled: true,
             stores: Vec::new(),
             hidden_types: Vec::new(),

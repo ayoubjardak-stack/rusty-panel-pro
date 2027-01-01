@@ -200,6 +200,7 @@ pub fn describe(method: &str, path: &str) -> Option<(String, String)> {
         ("PUT", ["settings"]) => "Changed panel settings",
         ("POST", ["webhooks"]) | ("PUT", ["webhooks", ..]) | ("DELETE", ["webhooks", ..]) => "Changed webhooks",
         ("POST", ["https"]) | ("POST", ["https", "reset"]) => "Changed the HTTPS certificate",
+        ("POST", ["me", "email"]) => "Changed own email",
         ("POST", ["me", "password"]) => "Changed own password",
         ("POST", ["me", "2fa", ..]) | ("DELETE", ["me", "2fa"]) => "Changed two-factor sign-in",
         ("POST", ["me", "keys"]) => "Made an API key",

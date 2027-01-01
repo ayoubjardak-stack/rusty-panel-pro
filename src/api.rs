@@ -1315,7 +1315,8 @@ pub async fn system(State(st): State<AppState>, user: AuthUser) -> Json<Value> {
             v["disk"] = json!({ "total": all, "free": free, "strict": crate::disks::strict(), "why_not": crate::disks::why_not() });
         }
         // A panel from before there were disk limits starts without one, until the owner picks it.
-        v["no_disk_limit"] = json!(st.store.read(|d| d.settings.max_disk_mb == 0 && d.users.iter().any(|u| u.role != crate::store::Role::Admin && u.max_disk_mb.is_none())));
+        v["no_disk_limit"] = json!(st.store.read(|d| d.settings.max_disk_mb == 0 && (d.settings.register_on || d.users.iter().any(|u| u.role != crate::store::Role::Admin && u.max_disk_mb.is_none()))));
+        v["waiting"] = json!(st.store.read(|d| d.users.iter().filter(|u| u.waiting).count()));
     }
     Json(v)
 }
@@ -1333,7 +1334,7 @@ fn look(s: &Settings) -> Value {
     json!({
         "panel_name": s.panel_name, "theme": s.theme, "accent": s.accent, "corners": s.corners, "announcement": s.announcement,
         "login_message": s.login_message, "footer_text": s.footer_text, "custom_css": s.custom_css, "icon": s.icon, "icon_stamp": s.icon_stamp,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": env!("CARGO_PKG_VERSION"), "register": crate::register::look(s),
     })
 }
 
@@ -1343,6 +1344,7 @@ fn settings_json(s: &Settings) -> Value {
         "corners": s.corners, "announcement": s.announcement, "login_message": s.login_message, "footer_text": s.footer_text, "custom_css": s.custom_css, "icon": s.icon,
         "user_create": s.user_create, "max_servers": s.max_servers, "max_memory_mb": s.max_memory_mb, "max_cpu": s.max_cpu, "max_disk_mb": s.max_disk_mb, "limits_auto": s.limits_auto, "auto_users": s.auto_users,
         "renew_days": s.renew_days, "renew_auto": s.renew_auto, "renew_sizes": s.renew_sizes, "expired_action": s.expired_action, "delete_after_days": s.delete_after_days, "user_ports": [s.user_ports.0, s.user_ports.1],
+        "register_on": s.register_on, "register_approve": s.register_approve, "register_gmail_only": s.register_gmail_only, "register_max": s.register_max,
         "bots_enabled": s.bots_enabled, "hidden_types": s.hidden_types, "stores": s.stores,
         "default_memory_mb": s.default_memory_mb, "max_backups": s.max_backups,
         "bedrock_catalog": s.bedrock_catalog,
@@ -1386,6 +1388,10 @@ pub struct SettingsBody {
     expired_action: Option<String>,
     delete_after_days: Option<u32>,
     user_ports: Option<(u16, u16)>,
+    register_on: Option<bool>,
+    register_approve: Option<bool>,
+    register_gmail_only: Option<bool>,
+    register_max: Option<u32>,
 }
 
 pub async fn put_settings(State(st): State<AppState>, user: AuthUser, Json(b): Json<SettingsBody>) -> ApiResult<Json<Value>> {
@@ -1446,6 +1452,9 @@ pub async fn put_settings(State(st): State<AppState>, user: AuthUser, Json(b): J
     }
     if b.auto_users.map(|n| !(1..=1000).contains(&n)).unwrap_or(false) {
         return Err(AppError::bad("Pick 1 to 1000 users"));
+    }
+    if b.register_max.map(|n| !(1..=10_000).contains(&n)).unwrap_or(false) {
+        return Err(AppError::bad("Pick 1 to 10000 users"));
     }
     if b.renew_sizes.iter().flatten().any(|n| *n > 3650) {
         return Err(AppError::bad("Pick 0 to 3650 days"));
@@ -1512,6 +1521,14 @@ pub async fn put_settings(State(st): State<AppState>, user: AuthUser, Json(b): J
         }
         if let Some(v) = b.user_create {
             s.user_create = v;
+        }
+        for (to, new) in [(&mut s.register_on, b.register_on), (&mut s.register_approve, b.register_approve), (&mut s.register_gmail_only, b.register_gmail_only)] {
+            if let Some(v) = new {
+                *to = v;
+            }
+        }
+        if let Some(v) = b.register_max {
+            s.register_max = v;
         }
         if let Some(v) = b.user_ports {
             s.user_ports = v;

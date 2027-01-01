@@ -165,6 +165,9 @@ impl FromRequestParts<AppState> for AuthUser {
             let uid = state.sessions.user_for(&token).ok_or_else(AppError::unauthorized)?;
             (state.store.read(|d| d.users.iter().find(|u| u.id == uid).cloned()).ok_or_else(AppError::unauthorized)?, false)
         };
+        if user.waiting {
+            return Err(AppError::unauthorized());
+        }
         // Normal users need the right permission for each part of a server.
         if user.role != Role::Admin {
             if let Some(perm) = permission_for(parts.method.as_str(), parts.uri.path()) {
@@ -182,6 +185,9 @@ impl FromRequestParts<AppState> for AuthUser {
 pub struct PublicUser {
     id: String,
     username: String,
+    /// Only admins and the user themselves ever get this.
+    email: String,
+    waiting: bool,
     role: Role,
     servers: Vec<String>,
     created: i64,
@@ -242,6 +248,8 @@ impl From<&User> for PublicUser {
         PublicUser {
             id: u.id.clone(),
             username: u.username.clone(),
+            email: u.email.clone(),
+            waiting: u.waiting,
             role: u.role,
             servers: u.servers.clone(),
             created: u.created,
@@ -272,6 +280,9 @@ const FAIL_WINDOW: Duration = Duration::from_secs(600);
 
 fn too_many_fails(name: &str) -> bool {
     let mut m = FAILS.lock().unwrap();
+    if m.len() > 5000 {
+        m.retain(|_, v| v.iter().any(|t| t.elapsed() < FAIL_WINDOW));
+    }
     let v = m.entry(name.to_lowercase()).or_default();
     v.retain(|t| t.elapsed() < FAIL_WINDOW);
     v.len() >= MAX_FAILS
@@ -300,7 +311,7 @@ pub fn sha256_hex(s: &str) -> String {
     sha2::Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn valid_username(name: &str) -> ApiResult<String> {
+pub fn valid_username(name: &str) -> ApiResult<String> {
     let name = name.trim();
     if name.is_empty() || name.len() > 32 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)) {
         return Err(AppError::bad("Usernames are 1 to 32 letters, numbers, _ - or ."));
@@ -308,7 +319,7 @@ fn valid_username(name: &str) -> ApiResult<String> {
     Ok(name.to_string())
 }
 
-fn valid_password(pw: &str) -> ApiResult<()> {
+pub fn valid_password(pw: &str) -> ApiResult<()> {
     if pw.chars().count() < 8 {
         return Err(AppError::bad("Passwords need at least 8 characters"));
     }
@@ -358,21 +369,34 @@ pub async fn setup(State(st): State<AppState>, Json(c): Json<Credentials>) -> Ap
 }
 
 pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> ApiResult<axum::response::Response> {
-    let name = c.username.trim().to_string();
-    if too_many_fails(&name) {
+    let typed = c.username.trim();
+    // Usernames have no @ in them, so this can only be somebody's email.
+    let user = st.store.read(|d| if typed.contains('@') { crate::register::by_email(d, typed).cloned() } else { d.users.iter().find(|u| u.username.eq_ignore_ascii_case(typed)).cloned() });
+    // Wrong tries count for the account, by whichever name. An email stays out of the activity log.
+    let name = match &user {
+        Some(u) => u.username.clone(),
+        None if typed.contains('@') => "an unknown email".to_string(),
+        None => typed.chars().take(60).collect(),
+    };
+    let key = if user.is_none() { typed.chars().take(300).collect() } else { name.clone() };
+    if too_many_fails(&key) {
         return Err(AppError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "Too many wrong tries. Wait 10 minutes and try again."));
     }
-    let user = st.store.read(|d| d.users.iter().find(|u| u.username.eq_ignore_ascii_case(&name)).cloned());
-    let ok = user.as_ref().map(|u| verify_password(&c.password, &u.password_hash)).unwrap_or(false);
+    // An unknown name takes as long as a known one, so the time doesn't tell which exist.
+    let hash = user.as_ref().map(|u| u.password_hash.as_str()).unwrap_or(&NOBODY);
+    let ok = verify_password(&c.password, hash) && user.is_some();
     let u = match user {
         Some(u) if ok => u,
         _ => {
-            note_fail(&name);
+            note_fail(&key);
             crate::events::audit(&st, &name, "Failed sign-in", "", "wrong username or password");
             tokio::time::sleep(Duration::from_millis(700)).await;
             return Err(AppError::new(axum::http::StatusCode::UNAUTHORIZED, "Wrong username or password"));
         }
     };
+    if u.waiting {
+        return Err(AppError::new(axum::http::StatusCode::FORBIDDEN, "Your account is waiting for an admin of this panel to let you in. Try again later."));
+    }
     if let Some(secret) = &u.totp_secret {
         let code = c.code.as_deref().map(str::trim).unwrap_or("");
         if code.is_empty() {
@@ -382,7 +406,7 @@ pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Ap
         let by_app = code_ok(secret, &u.username, code);
         let recovery = if by_app { None } else { verify_recovery(&st, &u.id, code) };
         if !by_app && recovery.is_none() {
-            note_fail(&name);
+            note_fail(&key);
             crate::events::audit(&st, &u.username, "Failed sign-in", "", "wrong two-factor code");
             tokio::time::sleep(Duration::from_millis(700)).await;
             return Err(AppError::new(axum::http::StatusCode::UNAUTHORIZED, "That code isn't right. Check the time on your phone, or use a recovery code."));
@@ -391,11 +415,19 @@ pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Ap
             crate::events::audit(&st, &u.username, "Signed in with a recovery code", "", &format!("{left} recovery codes left"));
         }
     }
-    clear_fails(&name);
+    clear_fails(&key);
     crate::events::audit(&st, &u.username, "Signed in", "", "");
-    let token = st.sessions.create(&u.id);
-    Ok(([(SET_COOKIE, session_cookie(&token, SESSION_LIFETIME.as_secs()))], Json(PublicUser::from(&u))).into_response())
+    Ok(signed_in(&st, &u))
 }
+
+/// Sign this user in, and tell the browser who they are.
+pub fn signed_in(st: &AppState, u: &User) -> axum::response::Response {
+    let token = st.sessions.create(&u.id);
+    ([(SET_COOKIE, session_cookie(&token, SESSION_LIFETIME.as_secs()))], Json(PublicUser::from(u))).into_response()
+}
+
+/// A password hash that belongs to nobody.
+static NOBODY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| hash_password("nobody has this password").unwrap_or_default());
 
 /// Use up a recovery code. Returns how many are left, or None if the code isn't one.
 fn verify_recovery(st: &AppState, uid: &str, code: &str) -> Option<usize> {
@@ -468,6 +500,8 @@ pub async fn list_users(State(st): State<AppState>, user: AuthUser) -> ApiResult
 #[derive(Deserialize)]
 pub struct NewUser {
     username: String,
+    #[serde(default)]
+    email: String,
     password: String,
     role: Role,
     #[serde(default)]
@@ -486,7 +520,9 @@ pub async fn create_user(State(st): State<AppState>, user: AuthUser, Json(n): Js
     user.require_admin()?;
     let username = valid_username(&n.username)?;
     valid_password(&n.password)?;
+    let email = if n.email.trim().is_empty() { String::new() } else { crate::register::valid_email(&n.email, false)? };
     let mut new = User {
+        email,
         disclaimer: 0,
         id: uuid::Uuid::new_v4().to_string(),
         username: username.clone(),
@@ -498,23 +534,24 @@ pub async fn create_user(State(st): State<AppState>, user: AuthUser, Json(n): Js
         ..Default::default()
     };
     n.limits.put(&mut new)?;
-    let added = st.store.write(|d| {
+    st.store.write(|d| -> ApiResult<()> {
         if d.users.iter().any(|u| u.username.eq_ignore_ascii_case(&username)) {
-            false
-        } else {
-            d.users.push(new.clone());
-            true
+            return Err(AppError::conflict("That username is taken"));
         }
-    })?;
-    if !added {
-        return Err(AppError::conflict("That username is taken"));
-    }
+        if crate::register::email_taken(d, &new.email, "") {
+            return Err(AppError::conflict("Another account uses that email"));
+        }
+        d.users.push(new.clone());
+        Ok(())
+    })??;
     Ok(Json(st.store.read(|d| with_limits(d, &new))))
 }
 
 #[derive(Deserialize)]
 pub struct UserUpdate {
     role: Option<Role>,
+    /// An empty one removes it.
+    email: Option<String>,
     servers: Option<Vec<String>>,
     password: Option<String>,
     permissions: Option<Vec<String>>,
@@ -538,14 +575,25 @@ pub async fn update_user(
         }
         _ => None,
     };
+    let email = match u.email.as_deref().map(str::trim) {
+        Some("") => Some(String::new()),
+        Some(e) => Some(crate::register::valid_email(e, false)?),
+        None => None,
+    };
     let result = st.store.write(|d| -> ApiResult<User> {
-        let admins = d.users.iter().filter(|x| x.role == Role::Admin).count();
+        if email.as_deref().is_some_and(|e| crate::register::email_taken(d, e, &id)) {
+            return Err(AppError::conflict("Another account uses that email"));
+        }
+        let admins = d.users.iter().filter(|x| x.role == Role::Admin && !x.waiting).count();
         let target = d.users.iter_mut().find(|x| x.id == id).ok_or_else(|| AppError::not_found("No such user"))?;
         if let Some(r) = u.role {
             if target.role == Role::Admin && r != Role::Admin && admins <= 1 {
                 return Err(AppError::bad("The panel needs at least one admin"));
             }
             target.role = r;
+        }
+        if let Some(e) = email {
+            target.email = e;
         }
         if let Some(s) = u.servers {
             target.servers = s;
