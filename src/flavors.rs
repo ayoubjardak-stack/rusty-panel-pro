@@ -61,10 +61,41 @@ pub fn get(id: &str) -> Option<&'static Flavor> {
     JAVA.iter().find(|f| f.id == id)
 }
 
-/// Does this Bedrock server have a version for this processor? Every Java type runs on both.
+/// Can this Bedrock server run on this processor? Every Java type runs on both.
 pub fn runs_on(flavor: &str, arch: &str) -> bool {
-    arch == "x64" || !matches!(flavor, "bedrock" | "pocketmine" | "betteraltay")
+    arch == "x64" || !matches!(flavor, "pocketmine" | "betteraltay")
 }
+
+/// Mojang makes its Bedrock server for x64 only. On ARM it runs through Box64, which translates it.
+pub fn emulated(flavor: &str, arch: &str) -> bool {
+    arch != "x64" && flavor == "bedrock"
+}
+
+/// An image with Box64 and the x64 libraries Bedrock needs, for ARM computers. It's the one from the
+/// well-known itzg project (MIT). Only its Box64 is used, never its own start script.
+pub fn box64_image() -> String {
+    std::env::var("RPP_BOX64_IMAGE").ok().filter(|i| crate::docker::image_ok(i)).unwrap_or_else(|| "itzg/minecraft-bedrock-server:latest".into())
+}
+
+/// How Box64 should behave: quiet, with the server's own libraries, and without a cache of up to
+/// 2 GB in the server's folder.
+pub const BOX64_ENV: &[(&str, &str)] = &[("BOX64_LOG", "0"), ("BOX64_NOBANNER", "1"), ("BOX64_DYNACACHE", "0"), ("BOX64_LD_LIBRARY_PATH", "/data:/data/lib:/usr/lib/box64-x86_64-linux-gnu")];
+
+/// The start command, translated by Box64 unless it says so itself.
+pub fn through_box64(mut args: Vec<String>) -> Vec<String> {
+    if args.first().is_some_and(|a| a.rsplit('/').next() != Some("box64")) {
+        args.insert(0, "box64".into());
+    }
+    args
+}
+
+/// Linux hands out memory in pieces of 4 KB, except for example on a Raspberry Pi 5 (16 KB), where
+/// Box64 has had trouble with the Bedrock server.
+pub fn big_pages() -> bool {
+    // SAFETY: only asks for a number.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) > 4096 }
+}
+pub const BIG_PAGES: &str = "This Linux uses 16 KB memory pages, like a Raspberry Pi 5 does, and the Bedrock server may crash with them. If it does on a Raspberry Pi, add the line kernel=kernel8.img to the end of /boot/firmware/config.txt and restart it.";
 
 pub fn get_bedrock(id: &str) -> Option<&'static Flavor> {
     BEDROCK.iter().find(|f| f.id == id)
@@ -916,6 +947,17 @@ mod pocketmine_tests {
         prepare_pocketmine(d.path(), 19140, "").unwrap();
         let t = std::fs::read_to_string(&yml).unwrap();
         assert!(t.contains("    port-range: [19141, 19141]\n    mtu: 1200\n    advertise-addresses:\n      - 5.5.5.5\n"), "{t}");
+    }
+
+    #[test]
+    fn bedrock_on_arm() {
+        assert!(runs_on("bedrock", "arm64") && runs_on("waterdogpe", "arm64") && !runs_on("pocketmine", "arm64") && !runs_on("betteraltay", "arm64"));
+        assert!(emulated("bedrock", "arm64") && !emulated("bedrock", "x64") && !emulated("waterdogpe", "arm64"));
+        let go = |a: &[&str]| through_box64(a.iter().map(|x| x.to_string()).collect()).join(" ");
+        assert_eq!(go(&["./bedrock_server"]), "box64 ./bedrock_server");
+        assert_eq!(go(&["box64", "./bedrock_server", "-x"]), "box64 ./bedrock_server -x");
+        assert_eq!(go(&["/usr/local/bin/box64", "./bedrock_server"]), "/usr/local/bin/box64 ./bedrock_server");
+        assert!(crate::docker::image_ok(&box64_image()));
     }
 
     #[test]

@@ -227,7 +227,7 @@ pub async fn create_server(State(st): State<AppState>, user: AuthUser, Json(n): 
         return Err(AppError::bad("Pick a server type from the list"));
     }
     if n.edition == Edition::Bedrock && !crate::flavors::runs_on(&flavor, crate::docker::ARCH) {
-        return Err(AppError::bad("This server has no version for ARM processors, like the one in this computer. Paper, Velocity, WaterdogPE, Pumpkin and the other Java types work."));
+        return Err(AppError::bad("This server has no version for ARM processors, like the one in this computer. Mojang's Bedrock server, WaterdogPE, Pumpkin, Paper and the other Java types work."));
     }
     if game.as_ref().is_some_and(|g| !g.runs_here()) {
         return Err(AppError::bad(format!("This game has no server for this computer's processor ({})", crate::docker::ARCH)));
@@ -364,6 +364,14 @@ pub fn start_install_with(st: &AppState, cfg: ServerConfig, version: String, plu
 
 /// Get a Minecraft server's software and plugins, as the server's own user.
 async fn download(st: &AppState, cfg: &ServerConfig, version: &str, plugins: Vec<&'static str>, rt: &std::sync::Arc<crate::runtime::Runtime>) -> crate::store::anyhow_lite::Result<String> {
+    if cfg.edition == Edition::Bedrock && crate::flavors::emulated(&cfg.flavor, crate::docker::ARCH) {
+        // A new Minecraft can need a new Box64, so they're updated together.
+        match crate::docker::ensure_image(&crate::flavors::box64_image(), true, rt).await {
+            Err(e) if e.to_string() == install::CANCELLED => return Err(e),
+            Err(e) => rt.push(format!("[Panel] Couldn't get Box64, which runs this server on ARM: {e}. The panel tries again when the server starts.")),
+            Ok(()) => {}
+        }
+    }
     let (c, version, rt) = (cfg.clone(), version.to_string(), rt.clone());
     st.jail(cfg)
         .run(move |dir| async move {
@@ -1277,7 +1285,9 @@ pub async fn put_properties(State(st): State<AppState>, user: AuthUser, Path(id)
 pub async fn flavors(State(st): State<AppState>, _user: AuthUser) -> Json<Value> {
     let (hidden, bots) = st.store.read(|d| (d.settings.hidden_types.clone(), d.settings.bots_enabled));
     let not_here: Vec<&str> = crate::flavors::BEDROCK.iter().map(|f| f.id).filter(|f| !crate::flavors::runs_on(f, crate::docker::ARCH)).collect();
-    Json(json!({ "java": crate::flavors::JAVA, "bedrock": crate::flavors::BEDROCK, "bot": crate::bots::LANGUAGES, "hidden": hidden, "bots_enabled": bots, "not_here": not_here, "bot_examples": crate::bots::LANGUAGES.iter().filter(|l| crate::bots::has_starter(l.id)).map(|l| l.id).collect::<Vec<_>>(), "behind_velocity": crate::flavors::JAVA.iter().filter(|f| crate::velocity::can_be_behind(f.id)).map(|f| f.id).collect::<Vec<_>>() }))
+    Json(json!({ "java": crate::flavors::JAVA, "bedrock": crate::flavors::BEDROCK, "bot": crate::bots::LANGUAGES, "hidden": hidden, "bots_enabled": bots, "not_here": not_here,
+        "emulated": crate::flavors::BEDROCK.iter().map(|f| f.id).filter(|f| crate::flavors::emulated(f, crate::docker::ARCH)).collect::<Vec<_>>(), "big_pages": crate::flavors::big_pages().then_some(crate::flavors::BIG_PAGES),
+        "bot_examples": crate::bots::LANGUAGES.iter().filter(|l| crate::bots::has_starter(l.id)).map(|l| l.id).collect::<Vec<_>>(), "behind_velocity": crate::flavors::JAVA.iter().filter(|f| crate::velocity::can_be_behind(f.id)).map(|f| f.id).collect::<Vec<_>>() }))
 }
 
 pub async fn versions(State(st): State<AppState>, _user: AuthUser, Path(flavor): Path<String>) -> ApiResult<Json<Value>> {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0-beta.3
+
+- People can create an account on the sign-in page with their Gmail, when you switch it on. Bedrock servers run on ARM computers too.
+- Creating accounts is off until an admin turns it on in Admin settings, New accounts. New accounts are normal users, and wait until an admin lets them in.
+- Users have an email address. Only admins and the user see it, and they can sign in with it.
+- Mojang's Bedrock server runs on ARM through Box64. It's slower there than on x64.
+- After an update everything stays as it was.
+
 ## 0.1.0-beta.2
 
 - Disk limits for users and servers, Auto limits that fit your computer, and Auto renewal: big servers renew sooner, small ones later.

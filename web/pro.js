@@ -328,7 +328,7 @@ async function newServer(pick) {
     ${full ? `<div class="note warn small">You have ${sys.limits.used.servers} of ${sys.limits.max.servers} servers, so there's no room for one more. Delete one first, or ask an admin.</div>` : ""}
     <div class="tiles">
       ${java.length ? tile("java", cube("java"), "Minecraft Java", "Paper, Vanilla, Fabric, Forge and more") : ""}
-      ${bedrock.length ? tile("bedrock", cube("bedrock"), "Minecraft Bedrock", "For phones, consoles and Windows") : hiddenHere ? tile("x", cube("bedrock"), "Minecraft Bedrock", "", "Mojang makes it for x64 computers only") : ""}
+      ${bedrock.length ? tile("bedrock", cube("bedrock"), "Minecraft Bedrock", fl.emulated.includes("bedrock") ? "For phones, consoles and Windows. Slower on ARM, like here." : "For phones, consoles and Windows") : hiddenHere ? tile("x", cube("bedrock"), "Minecraft Bedrock", "", "Mojang makes it for x64 computers only") : ""}
       ${g.games.map((x) => tile("game:" + x.id, `<img class="kind-ico" src="/api/games/${esc(x.id)}/icon" alt="" data-ph="${esc(x.name)}">`, x.name, x.description, x.runs_here ? "" : `It doesn't run on this kind of processor (${g.arch})`)).join("")}
       ${java.some((x) => x.id === "velocity") && java.some((x) => x.id === "paper") ? tile("network", cube("proxy"), "Minecraft network", "A proxy and two servers, connected for you") : ""}
       ${langs.length ? tile("bot", botIcon, "Bot", "A Discord bot or another program") : ""}
@@ -349,7 +349,7 @@ async function ownerField(owner = "") {
   return `<label><span><b>Belongs to</b> &nbsp;- a user's server counts in their limits and has to be renewed</span><select name="owner"><option value="">Admins</option>${users.map((u) => `<option value="${esc(u.id)}" ${u.id === owner ? "selected" : ""}>${esc(u.username)}</option>`).join("")}</select></label>`;
 }
 
-async function newDetails(kind, { g, java, bedrock }) {
+async function newDetails(kind, { fl, g, java, bedrock }) {
   const [r, st, owner] = await Promise.all([room(), isAdmin() ? api("GET", "/settings").catch(() => ({})) : {}, ownerField()]);
   const game = kind.startsWith("game:") ? g.games.find((x) => x.id === kind.slice(5)) : null;
   const flavors = kind === "java" ? java : bedrock;
@@ -364,7 +364,8 @@ async function newDetails(kind, { g, java, bedrock }) {
       ${game ? (game.note ? `<div class="note small">${esc(game.note)}</div>` : "") : `<div class="form-grid">
         <label><span><b>Type</b></span><select name="flavor">${groups.map((x) => `<optgroup label="${esc(x)}">${flavors.filter((y) => y.group === x).map((y) => `<option value="${y.id}">${esc(y.label)}</option>`).join("")}</optgroup>`).join("")}</select></label>
         <label id="ns-ver"><span><b>Version</b></span><select name="version"><option value="latest">Latest</option></select></label></div>
-      <div class="note small" id="ns-note"></div>`}
+      <div class="note small" id="ns-note"></div>
+      <div class="note warn small" id="ns-slow" style="display:none"><b>This computer has an ARM processor, and Mojang makes this server for x64 only.</b> Box64 translates it while it runs, so it's slower, and Mojang doesn't support it. Give it 2 GB of memory or more and keep the world small. Paper with Geyser (under Minecraft Java) also lets Bedrock players in, and needs no translating.${fl.big_pages ? `<br>${esc(fl.big_pages)}` : ""}</div>`}
       ${powerFields(r, best, r.limited ? 100 : 0, least, game && GAME_DISK[game.id] && r.limited ? GAME_DISK[game.id] : 0)}
       ${game ? `<div class="form-grid">${gameFields(game, (f) => f.default, false)[0]}</div>${gameFields(game, (f) => f.default, false)[1]}` : ""}
       ${owner}
@@ -381,6 +382,7 @@ async function newDetails(kind, { g, java, bedrock }) {
   const type = async () => {
     const x = flavors.find((y) => y.id === f.flavor.value), my = ++load;
     $("#ns-note", m).textContent = x.note; $("#ns-note", m).style.display = x.note ? "" : "none";
+    $("#ns-slow", m).style.display = fl.emulated.includes(x.id) ? "" : "none";
     const free = NO_EULA.includes(x.id);
     $("#ns-eula", m).style.display = free ? "none" : ""; f.accept_eula.required = !free;
     f.version.innerHTML = `<option value="latest">Latest</option>` + (x.id === "pumpkin" ? `<option value="nightly">Nightly build</option>` : "");

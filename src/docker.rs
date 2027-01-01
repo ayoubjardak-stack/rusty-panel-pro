@@ -286,6 +286,8 @@ fn body(s: &Spec, kind: &str, cpus: u32, init: bool) -> Result<ContainerCreateBo
         attach_stdin: Some(kind == "server"),
         attach_stdout: Some(true),
         attach_stderr: Some(true),
+        // An image can come with a check of its own, made for its own start script.
+        healthcheck: Some(bollard::models::HealthConfig { test: Some(vec!["NONE".into()]), ..Default::default() }),
         exposed_ports: Some(ports.keys().cloned().collect()),
         labels: Some(HashMap::from([(LABEL.to_string(), s.server.clone()), (PANEL.to_string(), panel_id().to_string()), (KIND.to_string(), kind.to_string())])),
         host_config: Some(HostConfig {

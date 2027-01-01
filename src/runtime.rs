@@ -763,10 +763,26 @@ async fn launch(st: &crate::AppState, cfg: &ServerConfig, rt: &Arc<Runtime>, cra
             (image, args, env, read) = (run.image, run.args, run.env, run.read);
         }
         _ => {
-            image = if cfg.edition == Edition::Java && cfg.flavor != "pumpkin" { crate::java::image(&cfg) } else { base_image() };
-            args = if cfg.exec_command.trim().is_empty() { default_launch(&cfg, &dir)? } else { split_command(&cfg.exec_command) };
-            if cfg.edition == Edition::Bedrock {
-                env.push(("LD_LIBRARY_PATH".into(), "/data".into()));
+            image = if cfg.edition == Edition::Java && cfg.flavor != "pumpkin" {
+                crate::java::image(&cfg)
+            } else if cfg.edition == Edition::Bedrock && crate::flavors::emulated(&cfg.flavor, crate::docker::ARCH) {
+                crate::flavors::box64_image()
+            } else {
+                base_image()
+            };
+            let own = if cfg.exec_command.trim().is_empty() { default_launch(&cfg, &dir)? } else { split_command(&cfg.exec_command) };
+            if cfg.edition == Edition::Bedrock && crate::flavors::emulated(&cfg.flavor, crate::docker::ARCH) {
+                args = crate::flavors::through_box64(own);
+                env.extend(crate::flavors::BOX64_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+                rt.push("[Panel] Mojang makes this server for x64 computers, and this one is ARM. Box64 translates it while it runs, so it's slower.");
+                if crate::flavors::big_pages() {
+                    rt.push(format!("[Panel] {}", crate::flavors::BIG_PAGES));
+                }
+            } else {
+                args = own;
+                if cfg.edition == Edition::Bedrock {
+                    env.push(("LD_LIBRARY_PATH".into(), "/data".into()));
+                }
             }
         }
     }
