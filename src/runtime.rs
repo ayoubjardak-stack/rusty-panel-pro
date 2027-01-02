@@ -43,6 +43,8 @@ pub struct Runtime {
     notes: Mutex<Option<std::path::PathBuf>>,
     /// Set when the panel asked the server to stop, so the exit isn't taken for a crash.
     stop_requested: std::sync::atomic::AtomicBool,
+    /// The panel stopped it because nobody was playing. Shown until it starts again.
+    pub idle_stopped: std::sync::atomic::AtomicBool,
     /// Set by the Cancel button while a server is installing.
     cancel_install: std::sync::atomic::AtomicBool,
     /// Bots: values that are hidden in the console, like tokens.
@@ -103,6 +105,7 @@ impl Runtime {
             who: Mutex::new((String::new(), String::new())),
             notes: Mutex::new(None),
             stop_requested: std::sync::atomic::AtomicBool::new(false),
+            idle_stopped: std::sync::atomic::AtomicBool::new(false),
             cancel_install: std::sync::atomic::AtomicBool::new(false),
             secrets: Mutex::new(Vec::new()),
         }
@@ -128,6 +131,11 @@ impl Runtime {
     pub fn emit(&self, kind: &'static str, text: impl Into<String>) {
         let (id, name) = self.who.lock().unwrap().clone();
         crate::events::emit(kind, &id, &name, text);
+    }
+
+    /// How to talk to this game's server, while it runs.
+    pub fn game(&self) -> Option<Arc<crate::games::Talk>> {
+        self.game.lock().unwrap().clone()
     }
 
     /// Add a line to the console, and act on what it says: joins, leaves and chat.
@@ -423,6 +431,7 @@ impl Manager {
             }
             *status = Status::Installing;
         }
+        rt.idle_stopped.store(false, std::sync::atomic::Ordering::Relaxed);
         let _ = rt.tx.send("\u{1}status:installing".into());
         rt.stop_requested.store(false, std::sync::atomic::Ordering::SeqCst);
         rt.set_cancel(false);

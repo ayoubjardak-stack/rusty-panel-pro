@@ -341,6 +341,32 @@ async fn ensure_network(d: &Docker, name: &str, subnet: Option<&str>, talk: bool
     }
 }
 
+/// The addresses of the servers' own containers, as far as known: (network, bits).
+static SERVER_NET: Mutex<Option<(u32, u32)>> = Mutex::new(None);
+
+/// Does this request come from inside a server's container? Its word about others counts for nothing.
+pub fn from_a_server(ip: &std::net::Ipv4Addr) -> bool {
+    let n = u32::from(*ip);
+    (n & 0xffff_0000) == 0x0ad5_0000 || SERVER_NET.lock().unwrap().is_some_and(|(net, mask)| n & mask == net)
+}
+
+/// Find out which addresses Docker gives to servers.
+pub async fn learn_addresses() {
+    let Ok(d) = client() else { return };
+    let Ok(n) = d.inspect_network(NETWORK, None::<InspectNetworkOptions>).await else { return };
+    let subnet = n.ipam.and_then(|i| i.config).into_iter().flatten().find_map(|c| c.subnet.as_deref().and_then(subnet_of));
+    if subnet.is_some() {
+        *SERVER_NET.lock().unwrap() = subnet;
+    }
+}
+
+fn subnet_of(s: &str) -> Option<(u32, u32)> {
+    let (ip, bits) = s.split_once('/')?;
+    let (ip, bits): (std::net::Ipv4Addr, u32) = (ip.parse().ok()?, bits.parse().ok().filter(|b| (1..=32).contains(b))?);
+    let mask = u32::MAX << (32 - bits);
+    Some((u32::from(ip) & mask, mask))
+}
+
 /// The network a proxy shares with the servers behind it, and nobody else.
 pub fn proxy_network(index: u8) -> (String, String) {
     (format!("rustypanelpro-proxy-{}-{index}", panel_id()), format!("10.213.{index}.0/24"))
@@ -365,6 +391,9 @@ pub async fn connect(server: &str, network: (String, String), address: &str) -> 
 
 async fn create(d: &Docker, s: &Spec, kind: &str, name: &str) -> Result<String> {
     ensure_network(d, NETWORK, None, false).await?;
+    if SERVER_NET.lock().unwrap().is_none() {
+        learn_addresses().await;
+    }
     remove(d, name).await?;
     let cpus = host().await?.cpus;
     let mut init = true;

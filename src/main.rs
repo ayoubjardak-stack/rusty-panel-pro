@@ -20,6 +20,9 @@ mod files;
 mod flavors;
 mod gallery;
 mod games;
+mod guard;
+mod hosting;
+mod idle;
 mod install;
 mod jail;
 mod java;
@@ -141,6 +144,14 @@ pub fn router(state: AppState) -> Router {
         .route("/me/disclaimer", post(auth::accept_disclaimer))
         .route("/users", get(auth::list_users).post(auth::create_user))
         .route("/me/email", post(register::change_email))
+        .route("/plans", get(hosting::list_plans).post(hosting::add_plan))
+        .route("/plans/{id}", put(hosting::change_plan).delete(hosting::remove_plan))
+        .route("/me/plan", get(hosting::my_plan).post(hosting::ask_plan).delete(hosting::forget_ask))
+        .route("/users/{id}/plan", post(hosting::answer))
+        .route("/users/{id}/renew", post(hosting::renew_all))
+        .route("/users/{id}/ban", post(hosting::ban).delete(hosting::unban))
+        .route("/bans", get(hosting::bans))
+        .route("/bans/remove", post(hosting::lift))
         .route("/users/waiting", axum::routing::delete(register::refuse_all))
         .route("/users/{id}/approve", post(register::approve))
         .route("/users/{id}", put(auth::update_user).delete(auth::delete_user))
@@ -236,6 +247,7 @@ pub fn router(state: AppState) -> Router {
         }))
         .route("/app.js", asset!("app.js", "text/javascript; charset=utf-8"))
         .route("/pro.js", asset!("pro.js", "text/javascript; charset=utf-8"))
+        .route("/hosting.js", asset!("hosting.js", "text/javascript; charset=utf-8"))
         .route("/style.css", asset!("style.css", "text/css; charset=utf-8"))
         .route("/logo.svg", asset!("logo.svg", "image/svg+xml"))
         .route("/brand", get(api::brand_icon))
@@ -378,6 +390,9 @@ async fn panel() {
     }
     background::start(state.clone(), crash_rx);
     tokio::spawn(limits::keep_time(state.clone()));
+    tokio::spawn(idle::watch(state.clone()));
+    tokio::spawn(guard::write_down(state.clone()));
+    tokio::spawn(docker::learn_addresses());
     tokio::spawn(ports::watch_other_apps());
     tokio::spawn(disks::watch(state.clone()));
     events::start(state.clone());

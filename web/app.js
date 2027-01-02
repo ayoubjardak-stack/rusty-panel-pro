@@ -1,4 +1,4 @@
-// Rusty Panel Pro web app: a small single-page app with no build step. pro.js has the other pages.
+// Rusty Panel Pro web app: a small single-page app with no build step. pro.js and hosting.js have the other pages.
 "use strict";
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -109,7 +109,8 @@ const routes = [
   [/^#\/?$/, () => pageDashboard()],
   [/^#\/dashboard$/, () => pageDashboard()],
   [/^#\/server\/([^/]+)(?:\/(\w+))?$/, pageServer],
-  [/^#\/users$/, () => pageUsers()],
+  [/^#\/users$/, () => pageCustomers()],
+  [/^#\/plan$/, () => pagePlan()],
   [/^#\/settings(?:\/(\w+))?$/, (tab) => pageSettings(tab)],
   [/^#\/account$/, pageAccount],
   [/^#\/audit$/, pageAudit],
@@ -130,6 +131,7 @@ async function router() {
   if (state.me && state.me.disclaimer_needed && !["#/login", "#/register", "#/setup", "#/status"].includes(hash)) {
     if (!(await showDisclaimer())) return;
   }
+  if (state.me && state.me.must_2fa && !["#/login", "#/register", "#/setup", "#/status"].includes(hash)) return need2fa();
   for (const [re, fn] of routes) {
     const m = hash.match(re);
     if (m) { try { await fn(...m.slice(1)); } catch (e) { toast(e.message, true); } return; }
@@ -319,7 +321,7 @@ function showDisclaimer() {
 // ---------- login and setup ----------
 // kind: "in" to sign in, "new" for somebody's own account, "first" for the panel's first admin.
 function authPage(kind, title, sub, button, submit) {
-  const r = state.look.register || {}, mail = r.gmail_only ? "Gmail" : "email";
+  const r = state.look.register || {}, mail = r.gmail_only ? "Gmail" : "email", at = (r.domains || []), plans = r.plans || [];
   const links = kind === "in" ? `${r.on ? `<div class="or"><span>New here?</span></div><a class="btn auth-wide" href="#/register">Create an account</a>` : ""}<p class="muted small auth-links"><a href="#/status">Server status</a></p>`
     : kind === "new" ? `<p class="muted small auth-links">Have an account already? <a href="#/login">Sign in</a></p>` : "";
   $("#app").innerHTML = `<div class="center-page"><div class="card auth-card">
@@ -327,11 +329,12 @@ function authPage(kind, title, sub, button, submit) {
     <h2>${esc(title)}</h2><p class="muted">${esc(sub)}</p>${kind !== "first" && state.look.login_message ? `<div class="note small">${esc(state.look.login_message)}</div>` : ""}
     <form id="f">
       <label><span>Username${kind === "in" && r.on ? ` or ${mail}` : ""}</span><input name="username" autocomplete="username" autocapitalize="none" spellcheck="false" ${kind === "in" ? "" : 'maxlength="32"'} required autofocus></label>
-      ${kind === "new" ? `<label><span>${r.gmail_only ? "Gmail address" : "Email address"}</span><input name="email" type="email" autocomplete="email" maxlength="254" placeholder="${r.gmail_only ? "you@gmail.com" : "you@example.com"}" required><small class="muted">Only you and this panel's admins see it. Don't use your ${r.gmail_only ? "Gmail" : "email"} password here.</small></label>` : ""}
+      ${kind === "new" ? `<label><span>${r.gmail_only ? "Gmail address" : "Email address"}</span><input name="email" type="email" autocomplete="email" maxlength="254" placeholder="${r.gmail_only ? "you@gmail.com" : at.length ? "you@" + esc(at[0]) : "you@example.com"}" required><small class="muted">${at.length ? `It has to end with ${at.map((d) => "@" + esc(d)).join(" or ")}. ` : ""}Only you and this panel's admins see it. Don't use your ${r.gmail_only ? "Gmail" : "email"} password here.</small></label>` : ""}
       <label><span>Password${kind === "in" ? "" : " - 8 letters or more"}</span><input name="password" type="password" autocomplete="${kind === "in" ? "current-password" : "new-password"}" ${kind === "in" ? "" : 'minlength="8"'} required></label>
       ${kind !== "in" ? `<label><span>Password again</span><input name="password2" type="password" autocomplete="new-password" required></label>` : ""}
+      ${kind === "new" && plans.length ? `<label><span>Plan</span><select name="plan"><option value="">I'll pick one later</option>${plans.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}${p.price ? ", " + esc(p.price) : ""}: ${esc(planSize(p).slice(0, 2).join(", "))}</option>`).join("")}</select><small class="muted">An admin answers. You don't pay in this panel.</small></label>` : ""}
       <button class="btn-primary auth-wide">${esc(button)}</button>
-    </form>${links}</div>${footerHtml()}</div>`;
+    </form>${links}${kind === "first" ? "" : helpLine()}</div>${footerHtml()}</div>`;
   $("#f").onsubmit = async (e) => {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.target)), b = $("#f .btn-primary");
@@ -347,7 +350,7 @@ function authPage(kind, title, sub, button, submit) {
 function waitingStep(name) {
   const card = $(".auth-card");
   card.querySelector("h2").textContent = "Your account is made";
-  card.querySelector("p.muted").innerHTML = `Now an admin of this panel has to let you in. After that, sign in as <b>${esc(name)}</b> with your password.`;
+  card.querySelector("p.muted").innerHTML = `Now an admin of this panel has to let you in. After that, sign in as <b>${esc(name)}</b> with your password.${contactHtml() ? ` Questions? ${contactHtml()}` : ""}`;
   $("#f").outerHTML = `<a class="btn btn-primary auth-wide" href="#/login">Back to sign in</a>`;
   $(".auth-links", card).remove(); $(".note", card)?.remove();
 }
@@ -367,7 +370,7 @@ function codeStep(f, submit) {
 async function pageLogin() {
   try { const s = await api("GET", "/setup"); if (s.needs_setup) { location.hash = "#/setup"; return; } } catch {}
   await loadLook();
-  authPage("in", "Sign in", "Sign in to run your game servers.", "Sign in", (f) => api("POST", "/login", { username: f.username, password: f.password, code: f.code }, { quiet401: true }));
+  authPage("in", "Sign in", state.look.company_name ? `Sign in to your servers at ${state.look.company_name}.` : "Sign in to run your game servers.", "Sign in", (f) => api("POST", "/login", { username: f.username, password: f.password, code: f.code }, { quiet401: true }));
 }
 // Somebody makes their own account, when the admin allows that.
 async function pageRegister() {
@@ -375,7 +378,7 @@ async function pageRegister() {
   const r = state.look.register;
   if (!r || !r.on) { location.hash = "#/login"; return; }
   authPage("new", "Create an account", r.approve ? "An admin lets you in after you sign up." : "Then you can make your own game servers.", "Create account",
-    (f) => api("POST", "/register", { username: f.username, email: f.email, password: f.password }));
+    (f) => api("POST", "/register", { username: f.username, email: f.email, password: f.password, plan: f.plan || "" }));
 }
 async function pageSetup() {
   authPage("first", "Welcome to " + state.look.panel_name, "Create the first admin account. You can add more users later.", "Create admin",
@@ -547,7 +550,7 @@ async function pageServer(id, tab = "terminal") {
       bindPower($("#sv-power"), refresh);
       if ($("#sv-timer")) $("#sv-timer").onclick = () => timerMenu(cur, () => { if (location.hash.endsWith("/schedule")) pageServer(id, "schedule"); else toast("See all timers in the Schedule tab"); });
     }
-    const renew = renewHtml(cur);
+    const renew = renewHtml(cur) + idleHtml(cur, true);
     if (renew !== shownRenew) { $("#sv-renew").innerHTML = shownRenew = renew; bindRenew($("#sv-renew"), refresh); }
     const on = cur.status === "running" || cur.status === "starting", top = cur.cpu_limit || ((state.sys && state.sys.docker && state.sys.docker.cpus) || 4) * 100;
     $("#sv-stats").innerHTML = (bot ? "" : meter("Players", cur.players.length, cur.max_players, `${cur.players.length}${cur.max_players ? " of " + cur.max_players : ""}`))

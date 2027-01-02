@@ -1,6 +1,6 @@
 <p align="center"><img src="web/icon-192.png" width="112" alt="Rusty Panel Pro"></p>
 <h1 align="center">Rusty Panel Pro <sup>beta</sup></h1>
-<p align="center">Game servers in their own containers, for you and the people you share them with.</p>
+<p align="center">Game servers in their own containers, for companies that give or sell them to customers.</p>
 
 Rusty Panel Pro is a web panel for a Linux computer. The panel is a normal app on the system, written in Rust. Every server it makes runs in its own Docker container, with a limit on memory, processor and disk.
 
@@ -26,9 +26,12 @@ It installs Docker and Docker Compose when they're missing, starts the panel and
 
 ## What it does
 
-- **Users and limits.** Each user makes their own servers, inside the number of servers, memory, processor and disk that you give them. Pick the numbers yourself, or let the panel divide what the computer has. A user can't see or reach another user's server.
-- **Creating accounts.** Switch this on in Admin settings, New accounts, and the sign-in page gets a button to create an account, with a Gmail address. You let each person in first, unless you turn that off.
-- **Renewing.** A user's server stops after 3 days unless they press Renew. You choose the number of days, or Auto: big servers renew sooner and small ones later. You also choose what happens to a server that isn't renewed: it stops and keeps its files, or it's deleted later. Admins' servers never have to be renewed.
+- **Plans.** Make plans in Admin settings, Hosting, each with its price, number of servers, memory, processor and disk. Customers see theirs in My plan and can ask for another one, and you answer. The panel takes no money: you get paid your own way.
+- **Customers.** One page with everyone who has an account: who is online, when they were last here, their plan and what they use. A customer can't see or reach another customer's server.
+- **Renewing.** A customer's server stops when it isn't renewed in time, and keeps its files unless you choose otherwise. Each plan has its own number of days. Customers press Renew themselves, or only you do, like after a payment. Without a plan it's every 3 days, or Auto: big servers renew sooner and small ones later. Admins' servers never have to be renewed.
+- **Creating accounts.** Switch this on in Admin settings, New accounts, and the sign-in page gets a button to create an account. You let each person in first, or turn on Auto accept.
+- **Stopping empty servers.** A customer's server can stop by itself when nobody has played for as many minutes as you pick.
+- **Bans.** Ban a customer for some days or for good, and let Auto ban block addresses that try too many passwords.
 - **Games.** Minecraft Java and Bedrock are built in, with plugins, mods and proxies. [Rust and Palworld](games) are extensions that the panel downloads from GitHub. You can [make one for another game](docs/GAMES.md) with three small text files.
 - **Bots.** Discord bots and other programs in Python, Node.js, Rust, Go or Java. You can switch them off.
 - **Your own look.** Change the name, the icon, the theme, the colours, the texts, or write your own CSS.
@@ -60,12 +63,23 @@ The panel runs as root, because it has to talk to Docker, so keep its admin acco
 
 ## Letting people create an account
 
-It's off until you switch it on in Admin settings, New accounts. A new account is always a normal user with your normal limits, never an admin.
+It's off until you switch it on in Admin settings, New accounts. A new account is always a normal customer, never an admin. It starts on the plan you pick, or with your normal limits.
 
-- New accounts wait in Users until you let them in. You can turn that off, but then anyone who can open your panel can run programs on your computer, inside containers and your limits. Keep it on when your panel is open to the internet, and set a disk limit.
-- The form asks for a Gmail address. You can allow other addresses too. Each address can have one account.
-- The panel sends no mail, so nobody checks that an address is really theirs. Only admins and the user see it. It isn't in the activity log, in webhooks or in extensions.
+- New accounts wait in Customers until you let them in. With Auto accept new accounts they're in at once, and then anyone who can open your panel can run programs on your computer, inside containers and your limits. Set a disk limit first.
+- The form asks for a Gmail address. You can allow any address, or only your own domains. Each address can have one account.
+- The panel sends no mail, so nobody checks that an address is really theirs. Only admins and the customer see it. It isn't in the activity log, in webhooks or in extensions.
 - One place can make 3 accounts an hour, the whole panel 30, and it stops at the number of users you pick (50 at first). Behind a web server of your own, have it send `X-Forwarded-For`, or the panel counts everybody as one place.
+
+## Bans, and who they can't hit
+
+- A banned customer is signed out at once. Their API keys stop, their servers stop and can't be started, and their email can't make a new account. No files are deleted. When the ban ends they get everything back, with the renewal time they had left.
+- Auto ban blocks an internet address, not an account. Who is signed in there stays signed in, and the real customer can sign in from anywhere else. It skips addresses that an admin or three customers used in the last day, because those are offices and homes.
+- Behind a web server of your own, have it send `X-Forwarded-For`. Without it everybody seems to come from that server, and Auto ban does nothing.
+- You can't ban yourself. If another admin banned you, `sudo rusty-panel-pro reset-password NAME` on the computer ends that ban.
+
+## When a server stops by itself
+
+Only customers' servers do, and only when the server itself says that nobody is on. Java servers are asked the way the game's server list does it, Bedrock servers with `list`, and Rust and Palworld through their own consoles. A server that doesn't answer keeps running, like one with `enable-status=false`. So do bots, proxies, the servers behind a proxy and admins' own servers. After a restart of the panel the minutes start again.
 
 ## How the disk limit works
 

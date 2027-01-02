@@ -89,6 +89,94 @@ pub struct User {
     /// How often this user's servers must be renewed. Empty uses the panel's setting, 0 is never.
     #[serde(default)]
     pub renew_days: Option<u32>,
+
+    // ---- As a customer of a hosting company ----
+    /// The id of their plan. Empty follows the panel's normal limits. The numbers above win over it.
+    #[serde(default)]
+    pub plan: String,
+    /// They asked for another plan, and no admin answered yet.
+    #[serde(default)]
+    pub plan_request: Option<PlanRequest>,
+    /// The admins' own words about them, like an invoice number. The user never gets this.
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub ban: Option<Ban>,
+    /// When they last had the panel open. Written now and then, see guard.rs.
+    #[serde(default)]
+    pub last_seen: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PlanRequest {
+    pub plan: String,
+    pub at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Ban {
+    /// The user reads this when they try to sign in.
+    pub reason: String,
+    pub at: i64,
+    /// None is for good.
+    pub until: Option<i64>,
+    /// The admin who did it.
+    pub by: String,
+}
+
+impl User {
+    pub fn banned(&self, now: i64) -> bool {
+        self.ban.as_ref().is_some_and(|b| b.until.is_none_or(|t| t > now))
+    }
+}
+
+/// What a hosting company sells or gives: limits, a renewal time and a price.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub about: String,
+    /// In the company's own words, like "5 EUR a month". The panel takes no money.
+    #[serde(default)]
+    pub price: String,
+    pub servers: u32,
+    pub memory_mb: u32,
+    pub cpu: u32,
+    /// 0 is no limit.
+    #[serde(default)]
+    pub disk_mb: u32,
+    /// Empty follows the panel's setting, 0 is never.
+    #[serde(default)]
+    pub renew_days: Option<u32>,
+    /// Customers press Renew themselves. Otherwise only an admin renews, like after a payment.
+    #[serde(default = "yes")]
+    pub self_renew: bool,
+    /// Minutes without players before a server stops. Empty follows the panel's setting, 0 is never.
+    #[serde(default)]
+    pub idle_minutes: Option<u32>,
+    /// Customers can see it and ask for it.
+    #[serde(default = "yes")]
+    pub visible: bool,
+}
+
+/// An email address that can't be used for a new account, because its account was banned.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct BannedEmail {
+    pub email: String,
+    pub reason: String,
+    pub at: i64,
+    pub until: Option<i64>,
+}
+
+/// An internet address that can't sign in or make accounts for a while. Auto ban makes these.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Block {
+    pub address: String,
+    pub why: String,
+    pub at: i64,
+    pub until: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -436,6 +524,39 @@ pub struct Settings {
     #[serde(default = "default_ports")]
     pub user_ports: (u16, u16),
 
+    // ---- The company that runs the panel ----
+    /// On the sign-in page and under every page. Empty shows nothing.
+    #[serde(default)]
+    pub company_name: String,
+    /// Where users ask for help: an email address, a web address, a phone number or words.
+    #[serde(default)]
+    pub support_contact: String,
+    /// Everybody needs two-factor sign-in before they can do anything else.
+    #[serde(default)]
+    pub require_2fa: bool,
+    /// Only addresses at these domains. Empty leaves it to `register_gmail_only`.
+    #[serde(default)]
+    pub email_domains: Vec<String>,
+
+    // ---- Hosting ----
+    /// The plan of new accounts. Empty gives them the panel's normal limits.
+    #[serde(default)]
+    pub default_plan: String,
+    /// Customers' servers stop after this many minutes without players. 0 is never.
+    #[serde(default)]
+    pub idle_minutes: u32,
+    /// Block an internet address for a while after too many wrong passwords or new accounts.
+    #[serde(default)]
+    pub auto_ban: bool,
+    #[serde(default = "default_ban_tries")]
+    pub auto_ban_tries: u32,
+    #[serde(default = "default_ban_minutes")]
+    pub auto_ban_minutes: u32,
+    /// Tell the admins about a customer's server that works at full power this many hours with
+    /// nobody on it. 0 is never.
+    #[serde(default)]
+    pub busy_hours: u32,
+
     // ---- New accounts ----
     /// People can create an account on the sign-in page.
     #[serde(default)]
@@ -512,6 +633,12 @@ fn default_max_memory() -> u32 {
 fn default_max_cpu() -> u32 {
     200
 }
+fn default_ban_tries() -> u32 {
+    10
+}
+fn default_ban_minutes() -> u32 {
+    30
+}
 fn default_register_max() -> u32 {
     50
 }
@@ -577,6 +704,16 @@ impl Default for Settings {
             delete_after_days: default_delete_after(),
             delete_since: 0,
             user_ports: default_ports(),
+            company_name: String::new(),
+            support_contact: String::new(),
+            require_2fa: false,
+            email_domains: Vec::new(),
+            default_plan: String::new(),
+            idle_minutes: 0,
+            auto_ban: false,
+            auto_ban_tries: default_ban_tries(),
+            auto_ban_minutes: default_ban_minutes(),
+            busy_hours: 0,
             register_on: false,
             register_approve: true,
             register_gmail_only: true,
@@ -607,6 +744,12 @@ pub struct Data {
     #[serde(default)]
     pub servers: Vec<ServerConfig>,
     #[serde(default)]
+    pub plans: Vec<Plan>,
+    #[serde(default)]
+    pub banned_emails: Vec<BannedEmail>,
+    #[serde(default)]
+    pub blocks: Vec<Block>,
+    #[serde(default)]
     pub settings: Settings,
     #[serde(default)]
     pub extensions: Vec<ExtensionState>,
@@ -635,6 +778,9 @@ pub struct Computer {
 pub const FIRST_UID: u32 = 1_900_000_000;
 
 impl Data {
+    pub fn plan(&self, id: &str) -> Option<&Plan> {
+        self.plans.iter().find(|p| p.id == id)
+    }
     /// A Linux user nobody had before. 0 when the panel isn't root.
     pub fn new_uid(&mut self) -> u32 {
         self.next_user += 1;

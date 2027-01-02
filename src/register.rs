@@ -30,20 +30,62 @@ const RESERVED: &[&str] = &["admin", "admins", "administrator", "root", "system"
 // ---------- email addresses ----------
 
 /// An address the way it's kept. Nothing is sent to it, so this only checks that it can be one.
-pub fn valid_email(text: &str, gmail_only: bool) -> ApiResult<String> {
+pub fn valid_email(text: &str, which: &Emails) -> ApiResult<String> {
     let text = text.trim();
     let wrong = || AppError::bad("That doesn't look like an email address");
     let (name, host) = text.rsplit_once('@').ok_or_else(wrong)?;
     let host = host.to_ascii_lowercase();
     let good_name = !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || "._%+-'".contains(c)) && !name.starts_with('.') && !name.ends_with('.') && !name.contains("..");
-    let good_host = host.len() <= 190 && host.contains('.') && host.split('.').all(|p| !p.is_empty() && p.len() <= 63 && !p.starts_with('-') && !p.ends_with('-') && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
-    if !good_name || !good_host {
+    if !good_name || !good_host(&host) {
         return Err(wrong());
     }
-    if gmail_only && !is_gmail(&host) {
-        return Err(AppError::bad("Use a Gmail address, one that ends in @gmail.com"));
+    match which {
+        Emails::Gmail if !is_gmail(&host) => return Err(AppError::bad("Use a Gmail address, one that ends in @gmail.com")),
+        Emails::At(l) if !l.contains(&host) => return Err(AppError::bad(format!("Use your work email, one that ends in @{}", l.join(" or @")))),
+        _ => {}
     }
     Ok(format!("{name}@{host}"))
+}
+
+fn good_host(host: &str) -> bool {
+    host.len() <= 190 && host.contains('.') && host.split('.').all(|p| !p.is_empty() && p.len() <= 63 && !p.starts_with('-') && !p.ends_with('-') && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
+/// Which addresses people can use for their account.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Emails {
+    Any,
+    Gmail,
+    /// Only at these domains, like the company's own.
+    At(Vec<String>),
+}
+
+pub fn emails(s: &Settings) -> Emails {
+    if !s.email_domains.is_empty() {
+        Emails::At(s.email_domains.clone())
+    } else if s.register_gmail_only {
+        Emails::Gmail
+    } else {
+        Emails::Any
+    }
+}
+
+/// The domains an admin typed, without the @ and written once.
+pub fn clean_domains(list: &[String]) -> ApiResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for t in list.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        let host = t.rsplit('@').next().unwrap_or("").to_ascii_lowercase();
+        if !good_host(&host) {
+            return Err(AppError::bad(format!("\"{}\" isn't a domain. Write it like example.com", t.chars().take(80).collect::<String>())));
+        }
+        if !out.contains(&host) {
+            out.push(host);
+        }
+    }
+    if out.len() > 20 {
+        return Err(AppError::bad("You can have up to 20 domains"));
+    }
+    Ok(out)
 }
 
 fn is_gmail(host: &str) -> bool {
@@ -123,14 +165,15 @@ impl Seen {
 
 fn near(ip: &IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v) => v.is_loopback() || v.is_private(),
+        // A server's container can write anything there, so it only speaks for itself.
+        IpAddr::V4(v) => v.is_loopback() || (v.is_private() && !crate::docker::from_a_server(v)),
         IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00,
     }
 }
 
 /// Who is asking, for counting. A web server in front of the panel says it in X-Forwarded-For;
 /// that's only believed when it's on this computer or network, and only the part it added itself.
-fn asker(ext: &Extensions, headers: &HeaderMap) -> String {
+pub fn asker(ext: &Extensions, headers: &HeaderMap) -> String {
     let Some(ConnectInfo(peer)) = ext.get::<ConnectInfo<SocketAddr>>() else { return String::new() };
     let mut ip = peer.ip().to_canonical();
     if near(&ip) {
@@ -174,7 +217,7 @@ fn name_for_new(name: &str) -> ApiResult<String> {
 
 /// What the sign-in page may know: that there are new accounts, and what it has to ask for.
 pub fn look(s: &Settings) -> serde_json::Value {
-    serde_json::json!({ "on": s.register_on, "gmail_only": s.register_gmail_only, "approve": s.register_approve })
+    serde_json::json!({ "on": s.register_on, "gmail_only": emails(s) == Emails::Gmail, "domains": s.email_domains, "approve": s.register_approve })
 }
 
 #[derive(Deserialize)]
@@ -182,6 +225,9 @@ pub struct NewAccount {
     username: String,
     email: String,
     password: String,
+    /// The plan they'd like. An admin says yes or no to it.
+    #[serde(default)]
+    plan: String,
 }
 
 /// Somebody who isn't signed in makes their own account.
@@ -189,12 +235,14 @@ pub async fn register(State(st): State<AppState>, ext: Extensions, headers: Head
     st.store.read(open)?;
     let from = asker(&ext, &headers);
     let wait = || AppError::new(StatusCode::TOO_MANY_REQUESTS, "Too many new accounts right now. Wait an hour and try again.");
+    crate::guard::may_enter(&st, &from)?;
     if !SEEN.lock().unwrap().another_try(&from) {
+        crate::guard::too_many_accounts(&st, &from);
         return Err(wait());
     }
-    let gmail_only = st.store.read(|d| d.settings.register_gmail_only);
+    let which = st.store.read(|d| emails(&d.settings));
     let username = name_for_new(&n.username)?;
-    let email = valid_email(&n.email, gmail_only)?;
+    let email = valid_email(&n.email, &which)?;
     crate::auth::valid_password(&n.password)?;
     if n.password.len() > 300 {
         return Err(AppError::bad("That password is too long"));
@@ -207,6 +255,13 @@ pub async fn register(State(st): State<AppState>, ext: Extensions, headers: Head
         if d.users.iter().any(|u| u.username.eq_ignore_ascii_case(&username)) {
             return Err(AppError::conflict("That username is taken"));
         }
+        let (m, now) = (mailbox(&email), chrono::Utc::now().timestamp());
+        if d.banned_emails.iter().any(|b| b.until.is_none_or(|t| t > now) && mailbox(&b.email) == m) {
+            return Err(AppError::new(StatusCode::FORBIDDEN, "You can't create an account with that email here"));
+        }
+        if !n.plan.is_empty() && !d.plan(&n.plan).is_some_and(|p| p.visible) {
+            return Err(AppError::bad("Pick a plan from the list"));
+        }
         if email_taken(d, &email, "") {
             return Err(AppError::conflict("There's an account with that email already. Sign in with it instead."));
         }
@@ -214,9 +269,10 @@ pub async fn register(State(st): State<AppState>, ext: Extensions, headers: Head
     };
     st.store.read(free)?;
     if !SEEN.lock().unwrap().take(&from) {
+        crate::guard::too_many_accounts(&st, &from);
         return Err(wait());
     }
-    let made = make(&st, &username, &email, n.password.clone(), free).await;
+    let made = make(&st, &username, &email, n.password.clone(), &n.plan, free).await;
     let user = match made {
         Ok(u) => u,
         Err(e) => {
@@ -231,7 +287,7 @@ pub async fn register(State(st): State<AppState>, ext: Extensions, headers: Head
     Ok(crate::auth::signed_in(&st, &user))
 }
 
-async fn make(st: &AppState, username: &str, email: &str, password: String, free: impl Fn(&Data) -> ApiResult<()>) -> ApiResult<User> {
+async fn make(st: &AppState, username: &str, email: &str, password: String, plan: &str, free: impl Fn(&Data) -> ApiResult<()>) -> ApiResult<User> {
     let hash = {
         let _turn = HASHING.acquire().await.map_err(|e| e.to_string())?;
         tokio::task::spawn_blocking(move || crate::auth::hash_password(&password)).await.map_err(|e| e.to_string())??
@@ -248,6 +304,8 @@ async fn make(st: &AppState, username: &str, email: &str, password: String, free
             created: chrono::Utc::now().timestamp(),
             permissions: crate::store::all_permissions(),
             waiting: d.settings.register_approve,
+            plan: d.settings.default_plan.clone(),
+            plan_request: Some(plan).filter(|p| !p.is_empty() && *p != d.settings.default_plan).map(|p| crate::store::PlanRequest { plan: p.to_string(), at: chrono::Utc::now().timestamp() }),
             ..Default::default()
         };
         d.users.push(user.clone());
@@ -260,8 +318,15 @@ async fn make(st: &AppState, username: &str, email: &str, password: String, free
 pub async fn approve(State(st): State<AppState>, user: AuthUser, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
     user.require_admin()?;
     let name = st.store.write(|d| {
+        let plans: Vec<String> = d.plans.iter().map(|p| p.id.clone()).collect();
         let u = d.users.iter_mut().find(|u| u.id == id)?;
         u.waiting = false;
+        // They picked a plan when they signed up, and the admin saw it.
+        if let Some(r) = u.plan_request.take() {
+            if plans.contains(&r.plan) {
+                u.plan = r.plan;
+            }
+        }
         Some(u.username.clone())
     })?;
     let name = name.ok_or_else(|| AppError::not_found("That account is gone"))?;
@@ -295,8 +360,9 @@ pub async fn change_email(State(st): State<AppState>, user: AuthUser, Json(b): J
     if !crate::auth::verify_password(&b.password, &user.0.password_hash) {
         return Err(AppError::bad("Your password is wrong"));
     }
-    let gmail_only = !user.is_admin() && st.store.read(|d| d.settings.register_on && d.settings.register_gmail_only);
-    let email = valid_email(&b.email, gmail_only)?;
+    // The same rule as for new accounts, so nobody gets around it afterwards.
+    let which = st.store.read(|d| if user.is_admin() || !(d.settings.register_on || !d.settings.email_domains.is_empty()) { Emails::Any } else { emails(&d.settings) });
+    let email = valid_email(&b.email, &which)?;
     let u = st.store.write(|d| -> ApiResult<User> {
         if email_taken(d, &email, &user.0.id) {
             return Err(AppError::conflict("Another account uses that email"));
@@ -305,7 +371,7 @@ pub async fn change_email(State(st): State<AppState>, user: AuthUser, Json(b): J
         u.email = email.clone();
         Ok(u.clone())
     })??;
-    Ok(Json(PublicUser::from(&u)))
+    Ok(Json(crate::auth::myself(&st, &u)))
 }
 
 #[cfg(test)]
@@ -314,15 +380,35 @@ mod tests {
 
     #[test]
     fn addresses() {
-        assert_eq!(valid_email(" Sam.Lee+x@GMAIL.com ", true).unwrap(), "Sam.Lee+x@gmail.com");
+        assert_eq!(valid_email(" Sam.Lee+x@GMAIL.com ", &Emails::Gmail).unwrap(), "Sam.Lee+x@gmail.com");
         for bad in ["", "sam", "@gmail.com", "sam@", "sam@gmail", "a b@gmail.com", "<b>@gmail.com", "sam@gmail.com\n", "sam\n@gmail.com", ".sam@gmail.com", "sa..m@gmail.com", "sam@-x.com", "sam@x..com", "a\"b@gmail.com", "sam@gmail.com, eve@gmail.com"] {
-            assert!(valid_email(bad, false).is_err() || bad == "sam@gmail.com\n", "{bad:?}");
+            assert!(valid_email(bad, &Emails::Any).is_err() || bad == "sam@gmail.com\n", "{bad:?}");
         }
-        assert!(valid_email("sam@example.org", false).is_ok());
-        assert!(valid_email("sam@example.org", true).is_err());
-        assert!(valid_email("sam@gmail.com.evil.org", true).is_err());
-        assert!(valid_email("sam@notgmail.com", true).is_err());
-        assert!(valid_email(&format!("{}@gmail.com", "a".repeat(65)), true).is_err());
+        assert!(valid_email("sam@example.org", &Emails::Any).is_ok());
+        assert!(valid_email("sam@example.org", &Emails::Gmail).is_err());
+        assert!(valid_email("sam@gmail.com.evil.org", &Emails::Gmail).is_err());
+        assert!(valid_email("sam@notgmail.com", &Emails::Gmail).is_err());
+        assert!(valid_email(&format!("{}@gmail.com", "a".repeat(65)), &Emails::Gmail).is_err());
+    }
+
+    #[test]
+    fn work_emails() {
+        let l = |a: &[&str]| clean_domains(&a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        let d = l(&["@Example.com", " example.com ", "", "sam@Shop.example.org"]).unwrap();
+        assert_eq!(d, ["example.com", "shop.example.org"]);
+        for bad in ["example", "exa mple.com", "http://example.com", "*.example.com", "example.com/x", "example.com,other.com"] {
+            assert!(l(&[bad]).is_err(), "{bad}");
+        }
+        let mut s = Settings::default();
+        assert_eq!(emails(&s), Emails::Gmail);
+        s.register_gmail_only = false;
+        assert_eq!(emails(&s), Emails::Any);
+        s.email_domains = d;
+        let at = emails(&s);
+        assert!(valid_email("sam@EXAMPLE.com", &at).is_ok());
+        for bad in ["sam@gmail.com", "sam@mail.example.com", "sam@example.com.evil.org", "sam@notexample.com", "sam@example.org", "sam@evil.org@example.co"] {
+            assert!(valid_email(bad, &at).is_err(), "{bad}");
+        }
     }
 
     #[test]

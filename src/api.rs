@@ -36,6 +36,7 @@ fn server_json(st: &AppState, cfg: &ServerConfig) -> Value {
         "exec_command": cfg.exec_command, "default_command": crate::runtime::launch_line(&ServerConfig { exec_command: String::new(), ..cfg.clone() }, &st.server_dir(&cfg.id)),
         "stop_command": cfg.stop_command, "autostart_delay": cfg.autostart_delay, "shutdown_timeout": cfg.shutdown_timeout,
         "ignored_exit_codes": cfg.ignored_exit_codes, "log_days": cfg.log_days, "crash_detection": cfg.crash_detection,
+        "idle_stopped": rt.idle_stopped.load(std::sync::atomic::Ordering::Relaxed) && status == Status::Stopped,
         "count_players": cfg.count_players, "show_on_status": cfg.show_on_status,
         "addons": crate::flavors::addons(&cfg.flavor),
         "public_ip": cfg.public_ip,
@@ -1077,7 +1078,27 @@ pub async fn console_ws(State(st): State<AppState>, user: AuthUser, Path(id): Pa
     let rt = st.manager.get(&cfg);
     let who = user.0.username.clone();
     let can_send = user.has_permission("commands");
-    Ok(ws.on_upgrade(move |socket| console_loop(socket, rt, st, who, id, can_send)))
+    Ok(ws.on_upgrade(move |socket| async move {
+        // Closed when this user may no longer be here: banned, deleted, or not on this server now.
+        let (uid, sid, st2, by_key) = (user.0.id.clone(), id.clone(), st.clone(), user.1);
+        let gone = async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let now = chrono::Utc::now().timestamp();
+                let ok = st2.store.read(|d| d.user(&uid).is_some_and(|u| !u.banned(now) && !u.waiting && d.servers.iter().any(|s| s.id == sid && crate::auth::may_open(u, s))));
+                if !ok {
+                    break;
+                }
+                if !by_key {
+                    crate::guard::here(&uid);
+                }
+            }
+        };
+        tokio::select! {
+            _ = console_loop(socket, rt, st, who, id, can_send) => {}
+            _ = gone => {}
+        }
+    }))
 }
 
 async fn console_loop(mut socket: WebSocket, rt: std::sync::Arc<crate::runtime::Runtime>, st: AppState, who: String, sid: String, can_send: bool) {
@@ -1305,7 +1326,8 @@ pub async fn system(State(st): State<AppState>, user: AuthUser) -> Json<Value> {
         v["user_ports"] = json!([s.user_ports.0, s.user_ports.1]);
         v["may_create"] = json!(user.is_admin() || s.user_create);
         v["computer"] = json!(d.computer);
-        v["renewals"] = json!({ "days": user.0.renew_days.unwrap_or(s.renew_days), "sizes": (s.renew_auto && user.0.renew_days.is_none()).then_some(s.renew_sizes), "action": s.expired_action, "delete_after_days": s.delete_after_days });
+        let own = crate::limits::own_days(d, &user.0);
+        v["renewals"] = json!({ "days": own.unwrap_or(s.renew_days), "sizes": (s.renew_auto && own.is_none()).then_some(s.renew_sizes), "action": s.expired_action, "delete_after_days": s.delete_after_days });
         if !user.is_admin() {
             v["limits"] = json!({ "max": crate::limits::allowed(d, &user.0), "used": crate::limits::used(d, &user.0.id, None) });
         }
@@ -1327,6 +1349,8 @@ pub async fn system(State(st): State<AppState>, user: AuthUser) -> Json<Value> {
         // A panel from before there were disk limits starts without one, until the owner picks it.
         v["no_disk_limit"] = json!(st.store.read(|d| d.settings.max_disk_mb == 0 && (d.settings.register_on || d.users.iter().any(|u| u.role != crate::store::Role::Admin && u.max_disk_mb.is_none()))));
         v["waiting"] = json!(st.store.read(|d| d.users.iter().filter(|u| u.waiting).count()));
+        v["plan_requests"] = json!(st.store.read(|d| d.users.iter().filter(|u| !u.waiting && u.plan_request.is_some()).count()));
+        v["busy"] = crate::idle::busy(&st);
     }
     Json(v)
 }
@@ -1334,7 +1358,11 @@ pub async fn system(State(st): State<AppState>, user: AuthUser) -> Json<Value> {
 /// Look of the panel; public so the sign-in page can use it too.
 pub async fn appearance(State(st): State<AppState>) -> Json<Value> {
     let s = st.store.read(|d| d.settings.clone());
-    Json(look(&s))
+    let mut v = look(&s);
+    if s.register_on {
+        v["register"]["plans"] = st.store.read(crate::hosting::offer);
+    }
+    Json(v)
 }
 
 /// Themes the panel comes with. "auto" follows the visitor's own light or dark setting.
@@ -1344,7 +1372,7 @@ fn look(s: &Settings) -> Value {
     json!({
         "panel_name": s.panel_name, "theme": s.theme, "accent": s.accent, "corners": s.corners, "announcement": s.announcement,
         "login_message": s.login_message, "footer_text": s.footer_text, "custom_css": s.custom_css, "icon": s.icon, "icon_stamp": s.icon_stamp,
-        "version": env!("CARGO_PKG_VERSION"), "register": crate::register::look(s),
+        "version": env!("CARGO_PKG_VERSION"), "company_name": s.company_name, "support_contact": s.support_contact, "register": crate::register::look(s),
     })
 }
 
@@ -1354,6 +1382,8 @@ fn settings_json(s: &Settings) -> Value {
         "corners": s.corners, "announcement": s.announcement, "login_message": s.login_message, "footer_text": s.footer_text, "custom_css": s.custom_css, "icon": s.icon,
         "user_create": s.user_create, "max_servers": s.max_servers, "max_memory_mb": s.max_memory_mb, "max_cpu": s.max_cpu, "max_disk_mb": s.max_disk_mb, "limits_auto": s.limits_auto, "auto_users": s.auto_users,
         "renew_days": s.renew_days, "renew_auto": s.renew_auto, "renew_sizes": s.renew_sizes, "expired_action": s.expired_action, "delete_after_days": s.delete_after_days, "user_ports": [s.user_ports.0, s.user_ports.1],
+        "company_name": s.company_name, "support_contact": s.support_contact, "require_2fa": s.require_2fa, "email_domains": s.email_domains,
+        "default_plan": s.default_plan, "idle_minutes": s.idle_minutes, "auto_ban": s.auto_ban, "auto_ban_tries": s.auto_ban_tries, "auto_ban_minutes": s.auto_ban_minutes, "busy_hours": s.busy_hours,
         "register_on": s.register_on, "register_approve": s.register_approve, "register_gmail_only": s.register_gmail_only, "register_max": s.register_max,
         "bots_enabled": s.bots_enabled, "hidden_types": s.hidden_types, "stores": s.stores,
         "default_memory_mb": s.default_memory_mb, "max_backups": s.max_backups,
@@ -1398,6 +1428,16 @@ pub struct SettingsBody {
     expired_action: Option<String>,
     delete_after_days: Option<u32>,
     user_ports: Option<(u16, u16)>,
+    company_name: Option<String>,
+    support_contact: Option<String>,
+    require_2fa: Option<bool>,
+    email_domains: Option<Vec<String>>,
+    default_plan: Option<String>,
+    idle_minutes: Option<u32>,
+    auto_ban: Option<bool>,
+    auto_ban_tries: Option<u32>,
+    auto_ban_minutes: Option<u32>,
+    busy_hours: Option<u32>,
     register_on: Option<bool>,
     register_approve: Option<bool>,
     register_gmail_only: Option<bool>,
@@ -1443,7 +1483,7 @@ pub async fn put_settings(State(st): State<AppState>, user: AuthUser, Json(b): J
     if b.corners.as_deref().map(|c| !["round", "soft", "square"].contains(&c)).unwrap_or(false) {
         return Err(AppError::bad("Corners are round, soft or square"));
     }
-    for (what, t, max) in [("announcement", &b.announcement, 500), ("sign-in message", &b.login_message, 1000), ("footer text", &b.footer_text, 300), ("custom CSS", &b.custom_css, 50_000)] {
+    for (what, t, max) in [("announcement", &b.announcement, 500), ("sign-in message", &b.login_message, 1000), ("footer text", &b.footer_text, 300), ("company name", &b.company_name, 80), ("support contact", &b.support_contact, 200), ("custom CSS", &b.custom_css, 50_000)] {
         if t.as_ref().map(|t| t.chars().count() > max).unwrap_or(false) {
             return Err(AppError::bad(format!("The {what} can be {max} characters at most")));
         }
@@ -1471,6 +1511,20 @@ pub async fn put_settings(State(st): State<AppState>, user: AuthUser, Json(b): J
     }
     if b.user_ports.map(|(a, z)| a < 1024 || a >= z).unwrap_or(false) {
         return Err(AppError::bad("The port range starts at 1024 or higher, and ends higher than it starts"));
+    }
+    if b.default_plan.as_deref().is_some_and(|p| !p.is_empty() && st.store.read(|d| d.plan(p).is_none())) {
+        return Err(AppError::bad("Pick a plan from the list"));
+    }
+    if b.idle_minutes.is_some_and(|n| !crate::hosting::idle_ok(n)) {
+        return Err(AppError::bad("Pick 5 to 10080 minutes, or 0 for never"));
+    }
+    if b.auto_ban_tries.is_some_and(|n| !(3..=1000).contains(&n)) || b.auto_ban_minutes.is_some_and(|n| !(1..=43_200).contains(&n)) || b.busy_hours.is_some_and(|n| n > 720) {
+        return Err(AppError::bad("Auto ban takes 3 to 1000 wrong passwords and 1 to 43200 minutes, and a warning comes after up to 720 hours"));
+    }
+    let email_domains = b.email_domains.as_deref().map(crate::register::clean_domains).transpose()?;
+    // Whoever turns this on shows that it works first, with their own phone and this computer's clock.
+    if b.require_2fa == Some(true) && !st.store.read(|d| d.settings.require_2fa) && user.0.totp_secret.is_none() {
+        return Err(AppError::bad("Turn on two-factor sign-in for yourself first, in My account. Then you can ask it of everyone."));
     }
     for c in b.bedrock_catalog.iter().flatten() {
         let ok = c.repo.split('/').count() == 2 && c.repo.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_./".contains(ch)) && !c.repo.contains("..");
@@ -1503,8 +1557,12 @@ pub async fn put_settings(State(st): State<AppState>, user: AuthUser, Json(b): J
         if let Some(m) = b.max_backups {
             d.settings.max_backups = m;
         }
+        // Without Auto ban nobody stays blocked by it.
+        if b.auto_ban == Some(false) {
+            d.blocks.clear();
+        }
         let s = &mut d.settings;
-        for (to, new) in [(&mut s.corners, b.corners), (&mut s.announcement, b.announcement), (&mut s.login_message, b.login_message), (&mut s.footer_text, b.footer_text), (&mut s.custom_css, b.custom_css)] {
+        for (to, new) in [(&mut s.corners, b.corners), (&mut s.announcement, b.announcement), (&mut s.login_message, b.login_message), (&mut s.footer_text, b.footer_text), (&mut s.company_name, b.company_name), (&mut s.support_contact, b.support_contact), (&mut s.custom_css, b.custom_css)] {
             if let Some(v) = new {
                 *to = v.trim().to_string();
             }
@@ -1532,10 +1590,21 @@ pub async fn put_settings(State(st): State<AppState>, user: AuthUser, Json(b): J
         if let Some(v) = b.user_create {
             s.user_create = v;
         }
-        for (to, new) in [(&mut s.register_on, b.register_on), (&mut s.register_approve, b.register_approve), (&mut s.register_gmail_only, b.register_gmail_only)] {
+        for (to, new) in [(&mut s.register_on, b.register_on), (&mut s.register_approve, b.register_approve), (&mut s.register_gmail_only, b.register_gmail_only), (&mut s.require_2fa, b.require_2fa), (&mut s.auto_ban, b.auto_ban)] {
             if let Some(v) = new {
                 *to = v;
             }
+        }
+        for (to, new) in [(&mut s.idle_minutes, b.idle_minutes), (&mut s.auto_ban_tries, b.auto_ban_tries), (&mut s.auto_ban_minutes, b.auto_ban_minutes), (&mut s.busy_hours, b.busy_hours)] {
+            if let Some(v) = new {
+                *to = v;
+            }
+        }
+        if let Some(v) = b.default_plan {
+            s.default_plan = v;
+        }
+        if let Some(v) = email_domains {
+            s.email_domains = v;
         }
         if let Some(v) = b.register_max {
             s.register_max = v;

@@ -31,7 +31,23 @@ pub fn limited_owner<'a>(d: &'a Data, cfg: &ServerConfig) -> Option<&'a User> {
 
 /// The most this user may have.
 pub fn allowed(d: &Data, u: &User) -> Amount {
-    Amount { servers: u.max_servers.unwrap_or(d.settings.max_servers), memory_mb: u.max_memory_mb.unwrap_or(d.settings.max_memory_mb), cpu: u.max_cpu.unwrap_or(d.settings.max_cpu), disk_mb: u.max_disk_mb.unwrap_or(d.settings.max_disk_mb) }
+    let (s, p) = (&d.settings, d.plan(&u.plan));
+    Amount {
+        servers: u.max_servers.or(p.map(|p| p.servers)).unwrap_or(s.max_servers),
+        memory_mb: u.max_memory_mb.or(p.map(|p| p.memory_mb)).unwrap_or(s.max_memory_mb),
+        cpu: u.max_cpu.or(p.map(|p| p.cpu)).unwrap_or(s.max_cpu),
+        disk_mb: u.max_disk_mb.or(p.map(|p| p.disk_mb)).unwrap_or(s.max_disk_mb),
+    }
+}
+
+/// The user's own number of days, or their plan's. None follows the panel's setting.
+pub fn own_days(d: &Data, u: &User) -> Option<u32> {
+    u.renew_days.or_else(|| d.plan(&u.plan)?.renew_days)
+}
+
+/// Can this user press Renew, or does the company do that?
+pub fn self_renew(d: &Data, u: &User) -> bool {
+    d.plan(&u.plan).is_none_or(|p| p.self_renew)
 }
 
 /// What this user's servers take together, running or not.
@@ -181,7 +197,7 @@ pub fn size_of(c: &Computer, cfg: &ServerConfig) -> Option<usize> {
 pub fn renew_days(d: &Data, cfg: &ServerConfig) -> Option<u32> {
     let u = limited_owner(d, cfg)?;
     let by_size = || size_of(&d.computer, cfg).filter(|_| d.settings.renew_auto).map(|i| d.settings.renew_sizes[i]);
-    Some(u.renew_days.or_else(by_size).unwrap_or(d.settings.renew_days)).filter(|n| *n > 0)
+    Some(own_days(d, u).or_else(by_size).unwrap_or(d.settings.renew_days)).filter(|n| *n > 0)
 }
 
 /// Put a server's end time right after a change. Call it on every change. `before` is the server as
@@ -211,8 +227,25 @@ pub fn deleted_at(d: &Data, cfg: &ServerConfig) -> Option<i64> {
 pub fn describe(d: &Data, cfg: &ServerConfig) -> Value {
     json!({
         "owner": cfg.owner, "owner_name": d.user(&cfg.owner).map(|u| u.username.clone()),
-        "expires_at": cfg.expires_at, "renew_days": renew_days(d, cfg), "size": size_of(&d.computer, cfg).filter(|_| d.settings.renew_auto && limited_owner(d, cfg).is_some_and(|u| u.renew_days.is_none())).map(|i| ["small", "middle", "big"][i]), "deleted_at": deleted_at(d, cfg),
+        "expires_at": cfg.expires_at, "renew_days": renew_days(d, cfg), "size": size_of(&d.computer, cfg).filter(|_| d.settings.renew_auto && limited_owner(d, cfg).is_some_and(|u| own_days(d, u).is_none())).map(|i| ["small", "middle", "big"][i]), "deleted_at": deleted_at(d, cfg),
+        "self_renew": limited_owner(d, cfg).is_none_or(|u| self_renew(d, u)), "owner_banned": banned_owner(d, cfg).is_some(), "idle_minutes": crate::idle::minutes(d, cfg),
     })
+}
+
+/// The ban of the user this server belongs to. Their servers wait until it's over.
+pub fn banned_owner<'a>(d: &'a Data, cfg: &ServerConfig) -> Option<&'a crate::store::Ban> {
+    d.user(&cfg.owner).filter(|u| u.banned(chrono::Utc::now().timestamp())).and_then(|u| u.ban.as_ref())
+}
+
+/// A user got another plan: their servers get a full time of it from now, like when they start it.
+/// Who has more left keeps that.
+pub fn start_plan(d: &mut Data, user: &str, now: i64) {
+    let all = d.clone();
+    for s in d.servers.iter_mut().filter(|s| s.owner == user) {
+        if let Some(days) = renew_days(&all, s) {
+            s.expires_at = Some(s.expires_at.unwrap_or(0).max(now + days as i64 * DAY));
+        }
+    }
 }
 
 /// Everything that can keep a server from starting. This is the one place every start goes through.
@@ -222,6 +255,9 @@ pub async fn may_start(st: &AppState, cfg: &ServerConfig) -> Result<(), String> 
     }
     let limited = st.store.read(|d| -> Result<bool, String> {
         let now = d.servers.iter().find(|s| s.id == cfg.id).ok_or("This server was deleted")?;
+        if banned_owner(d, now).is_some() {
+            return Err("This server's owner is banned from this panel, so it can't start.".into());
+        }
         if expired(now, chrono::Utc::now().timestamp()) {
             return Err("This server's time is up. Press Renew to use it again.".into());
         }
@@ -249,8 +285,14 @@ pub async fn renew(State(st): State<AppState>, user: AuthUser, Path(id): Path<St
             return Err(AppError::new(axum::http::StatusCode::FORBIDDEN, "Only the server's owner can renew it"));
         }
         let days = renew_days(d, s).ok_or_else(|| AppError::bad("This server doesn't need to be renewed"))?;
+        // A plan that the company renews, like after a payment. Then no day of it is lost.
+        let paid = limited_owner(d, s).is_some_and(|u| !self_renew(d, u));
+        if paid && !user.is_admin() {
+            return Err(AppError::new(axum::http::StatusCode::FORBIDDEN, "Your plan is renewed by the people who run this panel. Ask them."));
+        }
         let s = d.servers.iter_mut().find(|s| s.id == id).unwrap();
-        s.expires_at = Some(now + days as i64 * DAY);
+        let from = if paid { s.expires_at.unwrap_or(now).max(now) } else { now };
+        s.expires_at = Some(from + days as i64 * DAY);
         let s = s.clone();
         Ok(describe(d, &s))
     })??;
@@ -283,6 +325,7 @@ fn every() -> u64 {
 const WARN_BEFORE: i64 = DAY;
 
 async fn turn(st: &AppState, now: i64) {
+    crate::hosting::end_bans(st, now);
     // Settings or owners may have changed how long servers run.
     let wrong = |d: &Data| d.servers.iter().any(|s| renew_days(d, s).is_some() != s.expires_at.is_some());
     if st.store.read(wrong) {
@@ -293,7 +336,7 @@ async fn turn(st: &AppState, now: i64) {
             }
         });
     }
-    let servers: Vec<(ServerConfig, Option<i64>)> = st.store.read(|d| d.servers.iter().filter(|s| s.expires_at.is_some()).map(|s| (s.clone(), deleted_at(d, s))).collect());
+    let servers: Vec<(ServerConfig, Option<i64>)> = st.store.read(|d| d.servers.iter().filter(|s| s.expires_at.is_some() && banned_owner(d, s).is_none()).map(|s| (s.clone(), deleted_at(d, s))).collect());
     for (cfg, gone_at) in servers {
         let end = cfg.expires_at.unwrap_or(i64::MAX);
         let rt = st.manager.get(&cfg);

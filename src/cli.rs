@@ -109,6 +109,10 @@ fn reset_password(name: Option<&str>) -> Result<(), String> {
         u.totp_secret = None;
         u.totp_pending = None;
         u.recovery_codes.clear();
+        // Whoever is root on this computer is its owner, also when another admin banned them.
+        if u.role == crate::store::Role::Admin {
+            u.ban = None;
+        }
         Ok(())
     })?;
     println!("The new password of {name} is: {new}\nSign in with it, then change it in My account.");

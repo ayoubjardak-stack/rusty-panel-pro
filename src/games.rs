@@ -287,6 +287,10 @@ impl Pack {
         Ok(())
     }
 
+    /// Can this game's server be asked how many players are on?
+    pub fn counts_players(&self) -> bool {
+        matches!(&self.console, Console::Webrcon { .. } | Console::Http { players: Some(_), .. })
+    }
     pub fn runs_here(&self) -> bool {
         self.arch.iter().any(|a| a == crate::docker::ARCH)
     }
@@ -581,6 +585,20 @@ impl Talk {
         let r = self.request("GET", &p.path, user).send().await.ok()?.error_for_status().ok()?;
         let v: Value = serde_json::from_str(&body_text(r).await.ok()?).ok()?;
         Some(v[&p.list].as_array()?.iter().filter_map(|x| x[&p.name].as_str()).filter(|n| !n.is_empty()).map(|n| n.chars().take(64).collect()).collect())
+    }
+
+    /// How many players are on, from the server itself. None: it can't be asked, or didn't answer.
+    pub async fn how_many(&self) -> Option<u32> {
+        match &self.console {
+            Console::Http { players: Some(_), .. } => self.who_is_on().await.map(|l| l.len() as u32),
+            // Rust answers this with its numbers. Who is waiting to get in counts too.
+            Console::Webrcon { .. } => {
+                let v: Value = serde_json::from_str(&self.send("serverinfo").await.ok()?.join("\n")).ok()?;
+                let n = |k: &str| v[k].as_u64();
+                Some((n("Players")? + n("Queued").unwrap_or(0) + n("Joining").unwrap_or(0)) as u32)
+            }
+            _ => None,
+        }
     }
 
     /// Send a command. Returns the lines it answered.

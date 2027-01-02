@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.0-beta.4
+
+- Made for hosting companies: plans with a price, a page of all your customers, bans, auto ban, and servers that stop when nobody plays.
+- Plans in Admin settings, Hosting: a name, a price, servers, memory, processor, disk, and how often a customer's servers are renewed. Customers see theirs in My plan and can ask for another one. The panel takes no money.
+- A plan can be renewed by the customers themselves, or only by you, like after a payment.
+- Customers (it was Users) shows everyone with an account, who is online and when each was last here.
+- Ban a customer for some days or for good. Their servers stop, their files stay, and their renewal time stands still until the ban ends.
+- Auto ban blocks an internet address for a while after too many wrong passwords or new accounts. It never locks an account, so strangers can't keep a real customer out.
+- A warning when a customer's server works at full power for hours with nobody on it.
+- Servers can stop by themselves when nobody plays. Each plan can have its own time.
+- Auto accept new accounts is a switch of its own. You also pick the plan they start on, and which email domains are fine.
+- Your company's name and support contact for customers, and two-factor sign-in for everyone if you want it.
+- Ten wrong passwords used to lock the account for ten minutes. Now they only stop the place they came from.
+- After an update everything stays as it was. Plans, auto stop, auto ban and the warning are off until you set them.
+
 ## 0.1.0-beta.3
 
 - People can create an account on the sign-in page with their Gmail, when you switch it on. Bedrock servers run on ARM computers too.

@@ -12,6 +12,7 @@ const ICONS = {
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/>',
   list: '<path d="M8 6h12M8 12h12M8 18h12"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8M16 7l3 3"/>',
+  card: '<rect x="3.5" y="6" width="17" height="12" rx="2"/><path d="M3.5 10h17M7 14.5h4"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   play: '<path d="M8 5v14l11-7z" fill="currentColor"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
@@ -57,8 +58,16 @@ function renewHtml(s) {
   const over = s.expires_at * 1000 <= Date.now(), left = s.expires_at - Date.now() / 1000;
   const cls = over ? "over" : left < 86400 ? "soon" : "";
   const files = s.deleted_at ? (s.deleted_at * 1000 <= Date.now() ? "Its files are being deleted." : `<b>Its files are deleted on ${esc(fmtDate(s.deleted_at))}.</b>`) : over ? "Its files are kept." : "";
-  const text = over ? `Time is up, so it's stopped. ${files}` : `Renew within ${esc(untilText(s.expires_at))}, or it stops.${s.deleted_at && left < 86400 ? " " + files : ""}`;
-  return `<div class="renew ${cls}">${ico("clock")}<span>${text}</span>${mine(s) ? `<button class="btn-sm ${cls ? "btn-primary" : ""}" data-renew="${esc(s.id)}">Renew</button>` : ""}</div>`;
+  if (s.owner_banned) return `<div class="renew">${ico("clock")}<span>Its owner is banned, so it can't start. Its time stands still.</span></div>`;
+  // The company renews this one, like after a payment.
+  const ours = !s.self_renew && !isAdmin(), ask = contactHtml() ? ` Ask ${contactHtml()}` : ` Ask ${esc(team())}`;
+  const text = over ? `Time is up, so it's stopped. ${files}${ours ? ask + " to renew it." : ""}` : ours ? `Yours until ${esc(fmtDate(s.expires_at))}.${left < 259200 ? ask + " to renew it, or it stops." : ""}` : `Renew within ${esc(untilText(s.expires_at))}, or it stops.${s.deleted_at && left < 86400 ? " " + files : ""}`;
+  return `<div class="renew ${cls}">${ico("clock")}<span>${text}</span>${mine(s) && !ours ? `<button class="btn-sm ${cls ? "btn-primary" : ""}" data-renew="${esc(s.id)}">Renew</button>` : ""}</div>`;
+}
+// About stopping with nobody on. The server's own page also says when that happens.
+function idleHtml(s, page = false) {
+  if (s.idle_stopped) return `<div class="renew">${ico("clock")}<span>Nobody was playing, so it stopped. Press Start to play again.</span></div>`;
+  return page && s.idle_minutes && s.status === "running" ? `<div class="muted small idle-line">It stops after ${plural(s.idle_minutes, "minute")} with nobody on it.</div>` : "";
 }
 function bindRenew(root, after) {
   $$("[data-renew]", root).forEach((b) => (b.onclick = async () => {
@@ -119,7 +128,7 @@ async function shell(active, html) {
       ${sys.may_create ? `<button class="btn-primary new-big" id="nav-create">${ico("plus")} New server</button>` : ""}
       <nav class="nav">
         ${link("dashboard", "home", "Servers")}
-        ${isAdmin() ? link("users", "users", "Users", "#/users", sys.waiting) + link("extensions", "puzzle", "Games and extensions") + link("settings", "gear", "Admin settings") + link("audit", "list", "Activity") : ""}
+        ${isAdmin() ? link("users", "users", "Customers", "#/users", (sys.waiting || 0) + (sys.plan_requests || 0)) + link("extensions", "puzzle", "Games and extensions") + link("settings", "gear", "Admin settings") + link("audit", "list", "Activity") : link("plan", "card", "My plan")}
         ${link("account", "key", "My account")}
         ${state.extPages.map((x) => link("ext:" + x.id, "puzzle", x.name, "#/extension/" + esc(x.id))).join("")}
         ${own.length ? `<div class="nav-title">${others ? "Your servers" : "Jump to"}</div>${own.slice(0, 40).map(serverLink).join("")}` : ""}
@@ -162,12 +171,14 @@ function hostAlerts(sys) {
   const out = [];
   if (sys.docker_error) out.push(`<b>Docker isn't answering, so no server can start.</b> On the computer that runs the panel, type <span class="mono">sudo systemctl restart docker</span>. It said: ${esc(sys.docker_error)}`);
   else if (sys.docker && (!sys.docker.memory_limit || !sys.docker.cpu_limit)) {
-    out.push(`<b>This Linux can't hold servers to their ${!sys.docker.memory_limit ? "memory" : "processor"} limit, so your users' servers can't start.</b> ${!sys.docker.memory_limit
+    out.push(`<b>This Linux can't hold servers to their ${!sys.docker.memory_limit ? "memory" : "processor"} limit, so your customers' servers can't start.</b> ${!sys.docker.memory_limit
       ? `On a Raspberry Pi, add <span class="mono">cgroup_enable=memory cgroup_memory=1</span> to the end of the line in <span class="mono">/boot/firmware/cmdline.txt</span> and restart it.` : "Your Linux needs a kernel with processor limits (CFS quota)."} Your own servers do start.`);
   }
   const link = `<a href="#/settings/limits">Limits and renewals</a>`;
-  if (sys.waiting) out.push(`<b>${sys.waiting === 1 ? "Somebody wants an account" : `${sys.waiting} people want an account`} on this panel.</b> Let them in, or say no, in <a href="#/users">Users</a>.`);
-  if (sys.no_disk_limit) out.push(`<b>Your users have no disk limit yet, so one of them could fill this computer.</b> Pick one, or let the panel do it, in ${link}.`);
+  if (sys.waiting) out.push(`<b>${sys.waiting === 1 ? "Somebody wants an account" : `${sys.waiting} people want an account`} on this panel.</b> Let them in, or say no, in <a href="#/users">Customers</a>.`);
+  if (sys.plan_requests) out.push(`<b>${sys.plan_requests === 1 ? "A customer asks" : `${sys.plan_requests} customers ask`} for another plan.</b> Answer in <a href="#/users">Customers</a>.`);
+  for (const s of (sys.busy || []).slice(0, 5)) out.push(`<b><a href="#/server/${esc(s.id)}">${esc(s.name)}</a>${s.owner ? " of " + esc(s.owner) : ""} has worked at full power for hours with nobody on it.</b> Some games and bots do that. It can also be somebody mining coins on your computer, so have a look.`);
+  if (sys.no_disk_limit) out.push(`<b>Your customers have no disk limit yet, so one of them could fill this computer.</b> Pick one, or let the panel do it, in ${link}.`);
   if (sys.disk && !sys.disk.strict && sys.given.disk_mb) out.push(`<b>Disk limits aren't strict on this computer.</b> The panel measures every half minute and stops a server that's over its limit, so it can go over for a moment. It can't make closed disks here: ${esc(sys.disk.why_not || "unknown")}.`);
   if (sys.disk && sys.disk.free < 2147483648) out.push(`<b>This computer has only ${fmtBytes(sys.disk.free)} of disk free.</b> Delete old backups or other files, or servers stop saving.`);
   else if (sys.disk && sys.given.disk_mb * 1048576 > sys.disk.total) out.push(`Your servers may use ${gb(sys.given.disk_mb)} of disk together, and this computer has ${fmtBytes(sys.disk.total)}. That's fine until they really fill up.`);
@@ -187,7 +198,7 @@ function serverCard(s) {
       <div><span>Memory</span><b>${on ? fmtBytes(s.memory_used) : "-"} <small>of ${gb(s.memory_mb)}</small></b><div class="bar"><div style="width:${on ? Math.min(100, (s.memory_used / mem) * 100) : 0}%"></div></div></div>
       ${s.disk ? `<div><span>Disk</span><b>${fmtBytes(s.disk.used)} <small>of ${gb(s.disk_limit)}</small></b><div class="bar ${s.disk.used / s.disk.limit > 0.9 ? "full" : ""}"><div style="width:${Math.min(100, (s.disk.used / s.disk.limit) * 100)}%"></div></div></div>` : ""}
     </div>
-    ${renewHtml(s)}
+    ${renewHtml(s)}${idleHtml(s)}
     <div class="s-foot"><div class="s-addr ellip">${port}</div><div class="row">${can("power") ? powerButtons(s, true) : ""}</div></div></article>`;
 }
 
@@ -346,7 +357,7 @@ async function ownerField(owner = "") {
   if (!isAdmin()) return "";
   const users = (await api("GET", "/users").catch(() => [])).filter((u) => u.id !== state.me.id);
   if (!users.length) return "";
-  return `<label><span><b>Belongs to</b> &nbsp;- a user's server counts in their limits and has to be renewed</span><select name="owner"><option value="">Admins</option>${users.map((u) => `<option value="${esc(u.id)}" ${u.id === owner ? "selected" : ""}>${esc(u.username)}</option>`).join("")}</select></label>`;
+  return `<label><span><b>Belongs to</b> &nbsp;- a customer's server counts in their limits and has to be renewed</span><select name="owner"><option value="">Admins</option>${users.map((u) => `<option value="${esc(u.id)}" ${u.id === owner ? "selected" : ""}>${esc(u.username)}</option>`).join("")}</select></label>`;
 }
 
 async function newDetails(kind, { fl, g, java, bedrock }) {
@@ -405,37 +416,7 @@ async function newDetails(kind, { fl, g, java, bedrock }) {
   };
 }
 
-// ---------- users ----------
-async function pageUsers() {
-  if (!isAdmin()) { location.hash = "#/"; return; }
-  const [all, st] = await Promise.all([api("GET", "/users"), api("GET", "/settings")]);
-  const users = all.filter((u) => !u.waiting), waiting = all.filter((u) => u.waiting);
-  await shell("users", `<div class="page-head"><div><h1>Users</h1><div class="muted">Each user gets their own servers, inside the limits you set.</div></div><button class="btn-primary" id="u-new">${ico("plus")} Add user</button></div>
-    ${waiting.length ? `<div class="card"><div class="card-head"><h2>Waiting for you</h2>${waiting.length > 1 ? `<button class="btn-sm btn-quiet" id="w-none">Say no to all</button>` : ""}</div>
-      <p class="muted small">They made an account on the sign-in page. They can't do anything until you let them in. Nobody checked that the email is really theirs.</p>
-      ${waiting.map((u) => `<div class="wait-row"><span class="avatar">${esc(u.username[0].toUpperCase())}</span><div class="wait-who"><b>${esc(u.username)}</b><span class="muted small">${esc(u.email)} &middot; ${fmtDate(u.created)}</span></div><div class="row"><button class="btn-sm btn-primary" data-yes="${u.id}">Let in</button><button class="btn-sm btn-quiet" data-no="${u.id}">Say no</button></div></div>`).join("")}</div>` : ""}
-    <div class="s-grid">${users.map((u) => `<article class="s-card u-card"><div class="s-main"><span class="avatar big">${esc(u.username[0].toUpperCase())}</span><div class="s-text"><div class="s-name ellip">${esc(u.username)}${u.id === state.me.id ? ` <span class="muted small">(you)</span>` : ""}</div>
-        <div class="s-sub">${u.role === "admin" ? "Admin: no limits" : "User"}${u.two_factor ? " &middot; two-factor on" : ""}</div>${u.email ? `<div class="s-sub ellip" title="${esc(u.email)}">${esc(u.email)}</div>` : ""}</div></div>
-      ${u.max ? `<div class="u-meters">${meter("Servers", u.used.servers, u.max.servers, `${u.used.servers} of ${u.max.servers}`)}${meter("Memory", u.used.memory_mb, u.max.memory_mb, `${gb(u.used.memory_mb)} of ${gb(u.max.memory_mb)}`)}${meter("Processor", u.used.cpu, u.max.cpu, `${u.used.cpu / 100} of ${coresText(u.max.cpu)}`)}${meter("Disk", u.used.disk_mb, u.max.disk_mb, u.max.disk_mb ? `${gb(u.used.disk_mb)} of ${gb(u.max.disk_mb)}` : "No limit")}</div>
-      <div class="muted small">${st.renew_auto && u.limits.renew_days == null ? "Renews by each server's size" : renewDays(u, st) ? `Renews every ${renewDays(u, st)} ${renewDays(u, st) === 1 ? "day" : "days"}` : "Never has to renew"}</div>` : ""}
-      <div class="s-foot"><div class="muted small">Since ${esc(new Date(u.created * 1000).toLocaleDateString())}</div><div class="row"><button class="btn-sm" data-edit="${u.id}">Edit</button>${u.id !== state.me.id ? `<button class="btn-sm btn-quiet" data-del="${u.id}">Delete</button>` : ""}</div></div></article>`).join("")}</div>`);
-  $("#crumb").textContent = "Users";
-  $("#u-new").onclick = () => userModal(null, st);
-  $$("[data-yes]").forEach((b) => (b.onclick = async () => { b.disabled = true; await run(() => api("POST", `/users/${b.dataset.yes}/approve`), "They can sign in now"); pageUsers(); }));
-  $$("[data-no]").forEach((b) => (b.onclick = async () => {
-    const u = waiting.find((x) => x.id === b.dataset.no);
-    if (!(await confirmBox(`Say no to ${u.username}?`, "Their account is deleted. They can ask again while people can create accounts.", "Say no"))) return;
-    await run(() => api("DELETE", "/users/" + u.id), "Account deleted"); pageUsers();
-  }));
-  if ($("#w-none")) $("#w-none").onclick = async () => {
-    if (!(await confirmBox(`Say no to all ${waiting.length}?`, "Their accounts are deleted. Users you let in before stay.", "Say no to all"))) return;
-    await run(() => api("DELETE", "/users/waiting"), "Accounts deleted"); pageUsers();
-  };
-  $$("[data-edit]").forEach((b) => (b.onclick = () => userModal(users.find((u) => u.id === b.dataset.edit), st)));
-  $$("[data-del]").forEach((b) => (b.onclick = () => deleteUser(users.find((u) => u.id === b.dataset.del))));
-}
-const renewDays = (u, st) => (u.limits.renew_days ?? st.renew_days);
-
+// ---------- one customer ----------
 function deleteUser(u) {
   const theirs = state.servers.filter((s) => s.owner === u.id);
   const m = modal(`<h2>Delete ${esc(u.username)}?</h2><p class="muted">They're signed out and can't sign in any more.</p><form id="du">
@@ -447,66 +428,77 @@ function deleteUser(u) {
     e.preventDefault();
     const all = !!e.target.w && e.target.w.value === "delete";
     $$("button", m).forEach((b) => (b.disabled = true));
-    await run(() => api("DELETE", `/users/${u.id}?delete_servers=${all}`), "User deleted");
-    closeModal(); pageUsers();
+    await run(() => api("DELETE", `/users/${u.id}?delete_servers=${all}`), "Account deleted");
+    closeModal(); pageCustomers();
   };
 }
 
 let PERMS = [];
-async function userModal(u, st) {
+async function userModal(u, st, plans) {
   if (!PERMS.length) PERMS = (await api("GET", "/permissions")).permissions;
   const l = (u && u.limits) || {};
-  const lim = (name, label, help, value, normal, step = 1) => `<label><span><b>${label}</b> &nbsp;${help}</span><input name="${name}" type="number" min="0" step="${step}" value="${value ?? ""}" placeholder="${normal}, like everyone"></label>`;
+  const lim = (name, label, help, value, normal, step = 1) => `<label><span><b>${label}</b> &nbsp;${help}</span><input name="${name}" type="number" min="0" step="${step}" value="${value ?? ""}" data-normal="${normal}"></label>`;
   const shared = state.servers.filter((s) => !u || s.owner !== u.id);
-  const m = modal(`<h2>${u ? "Edit " + esc(u.username) : "Add a user"}</h2><form id="uf">
+  const m = modal(`<h2>${u ? "Edit " + esc(u.username) : "Add a customer"}</h2>${u && u.id !== state.me.id ? `<div class="row u-more">${u.role !== "admin" && u.admin.servers ? `<button class="btn-sm" id="u-renew">${ico("again")} Renew all their servers</button>` : ""}<button class="btn-sm btn-quiet" id="u-del">Delete this account</button></div>` : ""}<form id="uf">
     <div class="form-grid">${u ? "" : `<label><span><b>Username</b></span><input name="username" required autocomplete="off"></label>`}
     <label><span><b>${u ? "New password</b> &nbsp;- leave empty to keep it" : "Password</b> &nbsp;- 8 letters or more"}</span><input name="password" type="password" autocomplete="new-password" ${u ? "" : "required"} minlength="8"></label>
     <label><span><b>Email</b> &nbsp;- only admins and the user see it</span><input name="email" type="email" maxlength="254" autocomplete="off" value="${esc(u ? u.email : "")}" placeholder="Can stay empty"></label></div>
-    <div class="choice"><label><input type="radio" name="role" value="user" ${!u || u.role === "user" ? "checked" : ""}><div><b>User</b><span class="muted small">Has their own servers, with limits</span></div></label>
+    <div class="choice"><label><input type="radio" name="role" value="user" ${!u || u.role === "user" ? "checked" : ""}><div><b>Customer</b><span class="muted small">Has their own servers, with limits</span></div></label>
       <label><input type="radio" name="role" value="admin" ${u && u.role === "admin" ? "checked" : ""}><div><b>Admin</b><span class="muted small">Can do everything, with no limits</span></div></label></div>
-    <div id="u-user"><h3>Limits</h3><p class="muted small" style="margin-top:-6px">Leave one empty to use the panel's normal limit.</p><div class="form-grid">
+    <div id="u-user"><label><span><b>Plan</b></span><select name="plan"><option value="">No plan, the panel's normal limits</option>${plans.map((p) => `<option value="${esc(p.id)}" ${u ? (u.plan === p.id ? "selected" : "") : st.default_plan === p.id ? "selected" : ""}>${esc(p.name)}${p.price ? ", " + esc(p.price) : ""}: ${esc(planSize(p).slice(0, 2).join(", "))}</option>`).join("")}</select></label>
+      <label><span><b>Note</b> &nbsp;- only admins see it</span><textarea name="note" rows="2" maxlength="1000" placeholder="Like an invoice number">${esc(u ? u.admin.note : "")}</textarea></label>
+      <h3>Limits just for them</h3><p class="muted small" style="margin-top:-6px">Leave one empty to use the plan's number.</p><div class="form-grid">
       ${lim("max_servers", "Servers", "at most", l.max_servers, st.max_servers)}
       ${lim("max_memory_mb", "Memory", "in MB, for all their servers together", l.max_memory_mb, st.max_memory_mb)}
       ${lim("max_cpu", "Processor", "in %, for all together. 100 is one core.", l.max_cpu, st.max_cpu)}
-      ${lim("max_disk_gb", "Disk", "in GB, for files and backups. 0 is no limit.", l.max_disk_mb == null ? null : l.max_disk_mb / 1024, st.max_disk_mb ? st.max_disk_mb / 1024 : "No limit", 0.01)}
-      ${lim("renew_days", "Renew every", "days. 0 is never.", l.renew_days, st.renew_auto ? "By size" : st.renew_days)}</div>
+      ${lim("max_disk_gb", "Disk", "in GB, for files and backups. 0 is no limit.", l.max_disk_mb == null ? null : l.max_disk_mb / 1024, "", 0.01)}
+      ${lim("renew_days", "Renew every", "days. 0 is never.", l.renew_days, "")}</div>
       <details class="more" ${u && u.servers.length ? "open" : ""}><summary>Share other servers, and what they may do</summary>
       <div class="muted small">Other servers they can open. These don't count in their limits.</div>
       <div class="perm-grid">${shared.map((s) => `<label class="check"><input type="checkbox" name="srv" value="${s.id}" ${u && u.servers.includes(s.id) ? "checked" : ""}> <span>${esc(s.name)}</span></label>`).join("") || `<div class="muted small">There are none yet.</div>`}</div>
       <div class="muted small">What they may do on every server they can open, their own too</div>
       <div class="perm-grid">${PERMS.map((p) => `<label class="check"><input type="checkbox" name="perm" value="${p.id}" ${!u || u.permissions.includes(p.id) ? "checked" : ""}> <span>${esc(p.name)}</span></label>`).join("")}</div></details></div>
     ${u && u.two_factor ? `<label class="check"><input type="checkbox" name="reset2fa"> <span>Turn off their two-factor sign-in (if they lost their phone)</span></label>` : ""}
-    <div class="modal-foot"><button type="button" data-close>Cancel</button><button class="btn-primary">${u ? "Save" : "Add user"}</button></div></form>`);
+    <div class="modal-foot"><button type="button" data-close>Cancel</button><button class="btn-primary">${u ? "Save" : "Add customer"}</button></div></form>`);
   const f = $("#uf", m);
   const toggle = () => ($("#u-user", m).style.display = f.role.value === "admin" ? "none" : "");
   $$("[name=role]", f).forEach((r) => (r.onchange = toggle)); toggle();
+  // What an empty box means, for the plan that's picked now.
+  const normal = () => {
+    const p = plans.find((x) => x.id === f.plan.value), from = p ? "like the plan" : "like everyone", v = p || { servers: st.max_servers, memory_mb: st.max_memory_mb, cpu: st.max_cpu, disk_mb: st.max_disk_mb };
+    const days = p && p.renew_days != null ? p.renew_days : st.renew_auto ? "By size" : st.renew_days;
+    for (const [k, n] of [["max_servers", v.servers], ["max_memory_mb", v.memory_mb], ["max_cpu", v.cpu], ["max_disk_gb", v.disk_mb ? Math.round(v.disk_mb / 10.24) / 100 : "No limit"], ["renew_days", days]]) f[k].placeholder = `${n}, ${from}`;
+  };
+  f.plan.onchange = normal; normal();
+  if ($("#u-del", m)) $("#u-del", m).onclick = () => deleteUser(u);
+  if ($("#u-renew", m)) $("#u-renew", m).onclick = async (e) => { e.target.disabled = true; const r = await run(() => api("POST", `/users/${u.id}/renew`)); if (r) { toast(`Renewed ${plural(r.renewed, "server")}`); closeModal(); pageCustomers(); } };
   f.onsubmit = async (e) => {
     e.preventDefault();
     const n = (k) => (f[k].value === "" ? null : Number(f[k].value));
-    const body = { role: f.role.value, email: f.email.value, servers: $$("input[name=srv]:checked", f).map((c) => c.value), permissions: $$("input[name=perm]:checked", f).map((c) => c.value),
+    const body = { role: f.role.value, plan: f.plan.value, note: f.note.value, email: f.email.value, servers: $$("input[name=srv]:checked", f).map((c) => c.value), permissions: $$("input[name=perm]:checked", f).map((c) => c.value),
       limits: { max_servers: n("max_servers"), max_memory_mb: n("max_memory_mb"), max_cpu: n("max_cpu"), max_disk_mb: n("max_disk_gb") === null ? null : Math.round(n("max_disk_gb") * 1024), renew_days: n("renew_days") } };
     if (f.reset2fa && f.reset2fa.checked) body.reset_2fa = true;
     if (f.password.value) body.password = f.password.value;
-    const ok = u ? await run(() => api("PUT", "/users/" + u.id, body), "Saved") : await run(() => api("POST", "/users", { ...body, username: f.username.value }), "User added");
-    if (ok) { closeModal(); pageUsers(); }
+    const ok = u ? await run(() => api("PUT", "/users/" + u.id, body), "Saved") : await run(() => api("POST", "/users", { ...body, username: f.username.value }), "Customer added");
+    if (ok) { closeModal(); pageCustomers(); }
   };
 }
 
 // ---------- admin settings ----------
 const ACCENTS = [["#f0803c", "Rust"], ["#f2b33d", "Gold"], ["#4fb477", "Green"], ["#2bb5b8", "Teal"], ["#4f8df5", "Blue"], ["#8b6cf6", "Purple"], ["#e264a8", "Pink"], ["#e5534b", "Red"]];
 const THEME_NAMES = { midnight: "Midnight", slate: "Slate", forest: "Forest", grape: "Grape", amoled: "Black", light: "Light", sand: "Sand", auto: "Like the device" };
-const SETTINGS_TABS = [["look", "Look"], ["accounts", "New accounts"], ["limits", "Limits and renewals"], ["types", "Server types"], ["servers", "Servers"], ["links", "Connections"], ["https", "HTTPS"], ["about", "About"]];
+const SETTINGS_TABS = [["hosting", "Hosting"], ["accounts", "New accounts"], ["bans", "Bans"], ["look", "Look"], ["limits", "Limits and renewals"], ["types", "Server types"], ["servers", "Servers"], ["links", "Connections"], ["https", "HTTPS"], ["about", "About"]];
 const field = (name, label, help, value, attrs = "") => `<label><span><b>${esc(label)}</b>${help ? ` &nbsp;${esc(help)}` : ""}</span><input name="${name}" value="${esc(value)}" ${attrs}></label>`;
 const switchRow = (name, on, label, help = "") => `<label class="switch-row"><input type="checkbox" name="${name}" ${on ? "checked" : ""}><span class="switch"></span><span class="switch-text"><b>${esc(label)}</b>${help ? `<span class="muted small">${esc(help)}</span>` : ""}</span></label>`;
 
-async function pageSettings(tab = "look") {
+async function pageSettings(tab = "hosting") {
   if (!isAdmin()) { location.hash = "#/"; return; }
-  if (!SETTINGS_TABS.some(([k]) => k === tab)) tab = "look";
+  if (!SETTINGS_TABS.some(([k]) => k === tab)) tab = "hosting";
   const st = await api("GET", "/settings");
   await shell("settings", `<div class="page-head"><h1>Admin settings</h1></div>
     <div class="tabs">${SETTINGS_TABS.map(([k, l]) => `<a href="#/settings/${k}" class="${k === tab ? "active" : ""}">${l}</a>`).join("")}</div><div id="tab"></div>`);
   $("#crumb").textContent = "Admin settings";
-  await { look: setLook, accounts: setAccounts, limits: setLimits, types: setTypes, servers: setServers, links: setLinks, https: setHttps, about: setAbout }[tab](st);
+  await { hosting: setHosting, bans: setBans, look: setLook, accounts: setAccounts, limits: setLimits, types: setTypes, servers: setServers, links: setLinks, https: setHttps, about: setAbout }[tab](st);
 }
 const saveSettings = (body, msg = "Saved") => run(() => api("PUT", "/settings", body), msg);
 
@@ -547,15 +539,18 @@ function setLook(st) {
   };
 }
 
-function setAccounts(st) {
-  const each = [`${st.max_servers} ${st.max_servers === 1 ? "server" : "servers"}`, `${gb(st.max_memory_mb)} of memory`, coresText(st.max_cpu).replace("No limit", "no processor limit"), st.max_disk_mb ? `${gb(st.max_disk_mb)} of disk` : "no disk limit"];
+async function setAccounts(st) {
+  const { plans } = await api("GET", "/plans");
+  const normal = { servers: st.max_servers, memory_mb: st.max_memory_mb, cpu: st.max_cpu, disk_mb: st.max_disk_mb };
   $("#tab").innerHTML = `<form id="acc"><div class="card"><h2>Creating accounts</h2>
-      ${switchRow("register_on", st.register_on, "People can create an account", "Puts a Create an account button on the sign-in page. When it's off, only admins add users.")}
+      ${switchRow("register_on", st.register_on, "People can create an account", "Puts a Create an account button on the sign-in page. When it's off, only admins add customers.")}
       <div id="a-more">
-        ${switchRow("register_approve", st.register_approve, "I let each new account in first", "They wait in Users until an admin says yes. When it's off, they can use the panel at once.")}
-        ${switchRow("register_gmail_only", st.register_gmail_only, "Gmail addresses only", "When it's off, any email address is fine.")}
-        ${field("register_max", "Most users on this panel", "- no new accounts after that", st.register_max, 'type="number" min="1" max="10000" required')}
-        <div class="note small">Each new user gets ${esc(each.slice(0, -1).join(", "))} and ${esc(each.at(-1))}. Change that in <a href="#/settings/limits">Limits and renewals</a>.</div>
+        ${switchRow("auto_accept", !st.register_approve, "Auto accept new accounts", "They can use the panel at once. When it's off, they wait in Customers until an admin says yes.")}
+        <label><span><b>New accounts start on</b></span><select name="default_plan"><option value="">No plan, the panel's normal limits</option>${plans.map((p) => `<option value="${esc(p.id)}" ${p.id === st.default_plan ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label>
+        <label><span><b>Emails people can use</b></span><select name="mail"><option value="any">Any email address</option><option value="gmail" ${!st.email_domains.length && st.register_gmail_only ? "selected" : ""}>Gmail addresses only</option><option value="own" ${st.email_domains.length ? "selected" : ""}>Only these domains</option></select></label>
+        <div id="a-mail">${field("email_domains", "Domains", "- like example.com, with a comma between two", st.email_domains.join(", "), 'maxlength="2000"')}</div>
+        ${field("register_max", "Most accounts on this panel", "- no new accounts after that", st.register_max, 'type="number" min="1" max="10000" required')}
+        <div class="note small" id="a-gets"></div>
         <div class="note warn small" id="a-open"></div>
         <p class="muted small">The panel doesn't send mail, so nobody checks that an email really belongs to the person who typed it. One address can have one account, and one place can make 3 accounts an hour.</p>
       </div></div>
@@ -563,16 +558,19 @@ function setAccounts(st) {
   const f = $("#acc");
   const draw = () => {
     $("#a-more").style.display = f.register_on.checked ? "" : "none";
+    const plan = plans.find((p) => p.id === f.default_plan.value), each = planSize(plan || normal), link = plan ? `<a href="#/settings/hosting">Hosting</a>` : `<a href="#/settings/limits">Limits and renewals</a>`;
+    $("#a-gets").innerHTML = `Each new customer gets ${esc(each.slice(0, -1).join(", "))} and ${esc(each.at(-1))}. Change that in ${link}.`;
+    $("#a-mail").style.display = f.mail.value === "own" ? "" : "none"; f.email_domains.required = f.mail.value === "own" && f.register_on.checked;
     const risks = [];
-    if (!f.register_approve.checked) risks.push("<b>Anyone who can open this panel can run programs on this computer</b>, inside containers and your limits. Keep the switch above on if your panel is open to the internet.");
-    if (!st.max_disk_mb) risks.push(`<b>There's no disk limit</b>, so one user could fill this computer. Pick one in <a href="#/settings/limits">Limits and renewals</a>.`);
+    if (f.auto_accept.checked) risks.push("<b>Anyone who can open this panel can run programs on this computer</b>, inside containers and your limits. Keep Auto accept off if your panel is open to the internet and you don't know who comes.");
+    if (!(plan || normal).disk_mb) risks.push(`<b>There's no disk limit</b>, so one customer could fill this computer. Pick one in ${link}.`);
     $("#a-open").innerHTML = risks.join("<br>"); $("#a-open").style.display = risks.length ? "" : "none";
   };
-  ["register_on", "register_approve"].forEach((k) => (f[k].onchange = draw)); draw();
+  ["register_on", "auto_accept", "default_plan", "mail"].forEach((k) => (f[k].onchange = draw)); draw();
   f.onsubmit = async (e) => {
     e.preventDefault();
     const on = f.register_on.checked;
-    if (await saveSettings({ register_on: on, register_approve: f.register_approve.checked, register_gmail_only: f.register_gmail_only.checked, register_max: Number(f.register_max.value) }, on ? "People can create an account now" : "Only admins add users now")) pageSettings("accounts");
+    if (await saveSettings({ register_on: on, register_approve: !f.auto_accept.checked, default_plan: f.default_plan.value, register_gmail_only: f.mail.value === "gmail", email_domains: f.mail.value === "own" ? f.email_domains.value.split(/[\s,;]+/).filter(Boolean) : [], register_max: Number(f.register_max.value) }, on ? "People can create an account now" : "Only admins add customers now")) pageSettings("accounts");
   };
 }
 
@@ -581,20 +579,20 @@ async function setLimits(st) {
   const c = auto.computer, sizes = st.renew_sizes;
   const pick = (name, v, on, title, text) => `<label><input type="radio" name="${name}" value="${v}" ${on ? "checked" : ""}><div><b>${title}</b><span class="muted small">${text}</span></div></label>`;
   const days = 'type="number" min="0" max="3650" required';
-  $("#tab").innerHTML = `<form id="lim"><div class="card"><h2>What each user gets</h2><p class="muted small">These are the normal limits. You can give one user more or less in Users. Admins have no limits.</p>
-      ${switchRow("user_create", st.user_create, "Users can make their own servers", "When it's off, only admins make servers and give them to users.")}
+  $("#tab").innerHTML = `<form id="lim"><div class="card"><h2>What each customer gets</h2><p class="muted small">These are the normal limits. They count for customers with no plan. Plans are in <a href="#/settings/hosting">Hosting</a>, and you can give one customer more or less in Customers. Admins have no limits.</p>
+      ${switchRow("user_create", st.user_create, "Customers can make their own servers", "When it's off, only admins make servers and give them to customers.")}
       <div class="choice">${pick("la", "", !st.limits_auto, "I pick the numbers", "The same limits until you change them")}${pick("la", "1", st.limits_auto, "Auto", "The panel divides what this computer has")}</div>
       <div id="l-own"><div class="form-grid">${field("max_servers", "Servers", "at most", st.max_servers, 'type="number" min="0" max="10000"')}
-        ${field("max_memory_mb", "Memory", "in MB, for all of a user's servers together", st.max_memory_mb, 'type="number" min="0"')}
+        ${field("max_memory_mb", "Memory", "in MB, for all of a customer's servers together", st.max_memory_mb, 'type="number" min="0"')}
         ${field("max_cpu", "Processor", "in %, for all together. 100 is one core.", st.max_cpu, 'type="number" min="0"')}
         ${field("max_disk_gb", "Disk", "in GB, for files and backups together. 0 is no limit.", Math.round((st.max_disk_mb / 1024) * 100) / 100, 'type="number" min="0" step="0.01"')}</div></div>
-      <div id="l-auto"><div class="form-grid">${field("auto_users", "Users who share this computer", "", st.auto_users, 'type="number" min="1" max="1000"')}</div>
+      <div id="l-auto"><div class="form-grid">${field("auto_users", "Customers who share this computer", "", st.auto_users, 'type="number" min="1" max="1000"')}</div>
         <div class="kv" id="l-sum"></div>
-        <p class="muted small">This computer has ${gb(c.memory_mb)} of memory, ${c.cpus} ${c.cpus === 1 ? "core" : "cores"} and ${gb(c.disk_room_mb)} of disk for servers. A part of each stays free for the system and other apps, like CasaOS. The numbers change only when the computer or the number of users does.</p>
+        <p class="muted small">This computer has ${gb(c.memory_mb)} of memory, ${c.cpus} ${c.cpus === 1 ? "core" : "cores"} and ${gb(c.disk_room_mb)} of disk for servers. A part of each stays free for the system and other apps, like CasaOS. The numbers change only when the computer or the number of customers does.</p>
         <button type="button" class="btn-sm" id="l-take">Use these, but let me change them</button></div>
       ${auto.strict_disks ? `<p class="muted small">Linux itself holds the disk limit, for the game, uploads and backups. A full server can't write any more. Nothing is deleted.</p>` : `<div class="note warn small"><b>The disk limit isn't strict on this computer.</b> The panel measures every half minute and stops a server that's over its limit, so it can go over for a moment. Closed disks don't work here: ${esc(auto.why_not_strict || "unknown")}.</div>`}
-      <div class="form-grid">${field("p0", "Ports from", "- the numbers users' servers can use", st.user_ports[0], 'type="number" min="1024" max="65535"')}${field("p1", "Ports to", "", st.user_ports[1], 'type="number" min="1024" max="65535"')}</div></div>
-    <div class="card"><h2>Renewing</h2><p class="muted small">A user presses Renew to keep their server. This frees the memory of servers nobody uses any more. Admins' own servers never have to be renewed.</p>
+      <div class="form-grid">${field("p0", "Ports from", "- the numbers customers' servers can use", st.user_ports[0], 'type="number" min="1024" max="65535"')}${field("p1", "Ports to", "", st.user_ports[1], 'type="number" min="1024" max="65535"')}</div></div>
+    <div class="card"><h2>Renewing</h2><p class="muted small">A customer presses Renew to keep their server. This frees the memory of servers nobody uses any more. Admins' own servers never have to be renewed.</p>
       <div class="choice">${pick("ra", "", !st.renew_auto, "The same for every server", "You pick the number of days")}${pick("ra", "1", st.renew_auto, "Auto", "Big servers renew sooner, small ones later")}</div>
       <div id="r-own">${field("renew_days", "Renew every", "days. 0 turns renewing off.", st.renew_days, days)}</div>
       <div id="r-auto"><div class="form-grid">${field("rs0", "Small server", `days. Under ${auto.small_below}%.`, sizes[0], days)}${field("rs1", "Middle-sized server", `days. ${auto.small_below} to ${auto.middle_below - 1}%.`, sizes[1], days)}${field("rs2", "Big server", `days. ${auto.middle_below}% or more.`, sizes[2], days)}</div>
@@ -602,7 +600,7 @@ async function setLimits(st) {
       <p class="muted small">A change counts from each server's next renewal. Nobody loses time they already have.</p>
       <p style="margin:4px 0 8px"><b>When a server isn't renewed in time</b></p>
       <div class="choice">${pick("act", "keep", st.expired_action === "keep", "Stop it and keep its files", "It can be renewed and started again later")}${pick("act", "delete", st.expired_action === "delete", "Stop it, then delete it", "Its files and backups are gone for good")}</div>
-      <div id="l-del"><div class="note warn small"><b>Deleted servers can't be brought back.</b> Users see the day their server will be deleted. Servers that are stopped already get the full time from the moment you save.</div>
+      <div id="l-del"><div class="note warn small"><b>Deleted servers can't be brought back.</b> Customers see the day their server will be deleted. Servers that are stopped already get the full time from the moment you save.</div>
         ${field("delete_after_days", "Delete it after", "days without a renewal", st.delete_after_days, 'type="number" min="0" max="3650"')}</div></div>
     <div class="save-bar"><button class="btn-primary">Save</button></div></form>`;
   const f = $("#lim"), show = (id, on) => ($(id).style.display = on ? "" : "none"), n = (k) => Number(f[k].value) || 0;
@@ -615,7 +613,7 @@ async function setLimits(st) {
   $("#l-take").onclick = () => { const l = auto.limits; f.max_servers.value = l.servers; f.max_memory_mb.value = l.memory_mb; f.max_cpu.value = l.cpu; f.max_disk_gb.value = l.disk_mb / 1024; f.la.value = ""; draw(); };
   f.onsubmit = async (e) => {
     e.preventDefault();
-    if (f.act.value === "delete" && st.expired_action !== "delete" && !(await confirmBox("Delete servers that aren't renewed?", `A user's server is stopped when its time is up. ${n("delete_after_days")} days later the panel deletes it with its files and backups, and nobody can bring it back.`, "Yes, delete them"))) return;
+    if (f.act.value === "delete" && st.expired_action !== "delete" && !(await confirmBox("Delete servers that aren't renewed?", `A customer's server is stopped when its time is up. ${n("delete_after_days")} days later the panel deletes it with its files and backups, and nobody can bring it back.`, "Yes, delete them"))) return;
     const body = { user_create: f.user_create.checked, limits_auto: !!f.la.value, user_ports: [n("p0"), n("p1")], renew_auto: !!f.ra.value, expired_action: f.act.value, delete_after_days: n("delete_after_days") };
     Object.assign(body, f.la.value ? { auto_users: n("auto_users") } : { max_servers: n("max_servers"), max_memory_mb: n("max_memory_mb"), max_cpu: n("max_cpu"), max_disk_mb: Math.round(n("max_disk_gb") * 1024) });
     Object.assign(body, f.ra.value ? { renew_sizes: [n("rs0"), n("rs1"), n("rs2")] } : { renew_days: n("renew_days") });

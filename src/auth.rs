@@ -40,7 +40,9 @@ impl Sessions {
         map.get(token).filter(|(_, exp)| *exp > Instant::now()).map(|(u, _)| u.clone())
     }
     pub fn remove(&self, token: &str) {
-        self.map.lock().unwrap().remove(token);
+        if let Some((user, _)) = self.map.lock().unwrap().remove(token) {
+            crate::guard::left(&user);
+        }
     }
     pub fn remove_user(&self, user_id: &str) {
         self.map.lock().unwrap().retain(|_, (u, _)| u != user_id);
@@ -98,6 +100,16 @@ impl AuthUser {
     pub fn require_session(&self) -> ApiResult<()> {
         if self.1 { Err(AppError::new(axum::http::StatusCode::FORBIDDEN, "API keys can't change passwords, two-factor sign-in or API keys")) } else { Ok(()) }
     }
+}
+
+/// This user still has to turn on two-factor sign-in, because the panel asks it of everyone.
+pub fn must_2fa(d: &crate::store::Data, u: &User) -> bool {
+    d.settings.require_2fa && u.totp_secret.is_none()
+}
+
+/// What somebody can do before that: see who they are, accept the disclaimer and turn it on.
+fn before_2fa(path: &str) -> bool {
+    matches!(path.trim_start_matches("/api"), "/me" | "/me/disclaimer" | "/me/password" | "/me/2fa/start" | "/me/2fa/confirm")
 }
 
 /// May this user open this server: it's theirs, or an admin shared it with them.
@@ -168,6 +180,16 @@ impl FromRequestParts<AppState> for AuthUser {
         if user.waiting {
             return Err(AppError::unauthorized());
         }
+        let now = chrono::Utc::now().timestamp();
+        if user.banned(now) {
+            return Err(if by_key { AppError::new(axum::http::StatusCode::FORBIDDEN, crate::hosting::ban_text(user.ban.as_ref().unwrap())) } else { AppError::unauthorized() });
+        }
+        if !by_key {
+            crate::guard::here(&user.id);
+        }
+        if !before_2fa(parts.uri.path()) && state.store.read(|d| must_2fa(d, &user)) {
+            return Err(AppError::new(axum::http::StatusCode::FORBIDDEN, "This panel needs two-factor sign-in. Sign in and turn it on first."));
+        }
         // Normal users need the right permission for each part of a server.
         if user.role != Role::Admin {
             if let Some(perm) = permission_for(parts.method.as_str(), parts.uri.path()) {
@@ -196,6 +218,14 @@ pub struct PublicUser {
     api_keys: usize,
     /// True when this user still has to read and accept the disclaimer.
     disclaimer_needed: bool,
+    /// True when they have to turn on two-factor sign-in before anything else.
+    must_2fa: bool,
+    /// Their plan, and the one they asked for.
+    plan: String,
+    plan_request: Option<crate::store::PlanRequest>,
+    /// Only for admins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admin: Option<serde_json::Value>,
     /// This user's own limits. Empty ones follow the panel's settings.
     limits: Limits,
     /// What applies, and what their servers take of it. Only for users with limits.
@@ -205,22 +235,26 @@ pub struct PublicUser {
     used: Option<crate::limits::Amount>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug)]
 pub struct Limits {
-    max_servers: Option<u32>,
-    max_memory_mb: Option<u32>,
-    max_cpu: Option<u32>,
+    pub max_servers: Option<u32>,
+    pub max_memory_mb: Option<u32>,
+    pub max_cpu: Option<u32>,
     #[serde(default)]
-    max_disk_mb: Option<u32>,
-    renew_days: Option<u32>,
+    pub max_disk_mb: Option<u32>,
+    pub renew_days: Option<u32>,
 }
 
 impl Limits {
-    fn put(self, u: &mut User) -> ApiResult<()> {
+    pub fn check(&self) -> ApiResult<()> {
         let over = |v: Option<u32>, max: u32| v.map(|n| n > max).unwrap_or(false);
         if over(self.max_servers, 10_000) || over(self.max_memory_mb, crate::api::MAX_MEMORY) || over(self.max_cpu, 100_000) || over(self.max_disk_mb, crate::disks::MOST_MB) || over(self.renew_days, 3650) {
             return Err(AppError::bad("That limit is too big"));
         }
+        Ok(())
+    }
+    fn put(self, u: &mut User) -> ApiResult<()> {
+        self.check()?;
         u.max_servers = self.max_servers;
         u.max_memory_mb = self.max_memory_mb;
         u.max_cpu = self.max_cpu;
@@ -230,9 +264,17 @@ impl Limits {
     }
 }
 
+/// A user as they see themselves.
+pub fn myself(st: &AppState, u: &User) -> PublicUser {
+    PublicUser { must_2fa: st.store.read(|d| must_2fa(d, u)), ..PublicUser::from(u) }
+}
+
 /// A user as the browser sees them, with what they use of their limits.
 fn with_limits(d: &crate::store::Data, u: &User) -> PublicUser {
     let mut p = PublicUser::from(u);
+    let (seen, online) = crate::guard::last_seen(u);
+    let now = chrono::Utc::now().timestamp();
+    p.admin = Some(serde_json::json!({ "note": u.note, "ban": u.ban.as_ref().filter(|_| u.banned(now)), "last_seen": seen, "online": online, "servers": d.servers.iter().filter(|s| s.owner == u.id).count() }));
     if u.role != Role::Admin {
         p.max = Some(crate::limits::allowed(d, u));
         p.used = Some(crate::limits::used(d, &u.id, None));
@@ -257,6 +299,10 @@ impl From<&User> for PublicUser {
             two_factor: u.totp_secret.is_some(),
             api_keys: u.api_keys.len(),
             disclaimer_needed: u.disclaimer < DISCLAIMER_VERSION,
+            must_2fa: false,
+            plan: u.plan.clone(),
+            plan_request: u.plan_request.clone(),
+            admin: None,
             limits: Limits { max_servers: u.max_servers, max_memory_mb: u.max_memory_mb, max_cpu: u.max_cpu, max_disk_mb: u.max_disk_mb, renew_days: u.renew_days },
             max: None,
             used: None,
@@ -368,7 +414,7 @@ pub async fn setup(State(st): State<AppState>, Json(c): Json<Credentials>) -> Ap
     Ok(([(SET_COOKIE, session_cookie(&token, SESSION_LIFETIME.as_secs()))], Json(PublicUser::from(&user))))
 }
 
-pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> ApiResult<axum::response::Response> {
+pub async fn login(State(st): State<AppState>, ext: axum::http::Extensions, headers: HeaderMap, Json(c): Json<Credentials>) -> ApiResult<axum::response::Response> {
     let typed = c.username.trim();
     // Usernames have no @ in them, so this can only be somebody's email.
     let user = st.store.read(|d| if typed.contains('@') { crate::register::by_email(d, typed).cloned() } else { d.users.iter().find(|u| u.username.eq_ignore_ascii_case(typed)).cloned() });
@@ -378,8 +424,13 @@ pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Ap
         None if typed.contains('@') => "an unknown email".to_string(),
         None => typed.chars().take(60).collect(),
     };
-    let key = if user.is_none() { typed.chars().take(300).collect() } else { name.clone() };
+    // Counted for this account from this address, so a stranger's tries elsewhere never keep the
+    // real user out.
+    let from = crate::register::asker(&ext, &headers);
+    crate::guard::may_enter(&st, &from)?;
+    let key = format!("{from} {}", if user.is_none() { typed.chars().take(300).collect() } else { name.clone() });
     if too_many_fails(&key) {
+        crate::guard::wrong_password(&st, &from);
         return Err(AppError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "Too many wrong tries. Wait 10 minutes and try again."));
     }
     // An unknown name takes as long as a known one, so the time doesn't tell which exist.
@@ -389,6 +440,7 @@ pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Ap
         Some(u) if ok => u,
         _ => {
             note_fail(&key);
+            crate::guard::wrong_password(&st, &from);
             crate::events::audit(&st, &name, "Failed sign-in", "", "wrong username or password");
             tokio::time::sleep(Duration::from_millis(700)).await;
             return Err(AppError::new(axum::http::StatusCode::UNAUTHORIZED, "Wrong username or password"));
@@ -396,6 +448,9 @@ pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Ap
     };
     if u.waiting {
         return Err(AppError::new(axum::http::StatusCode::FORBIDDEN, "Your account is waiting for an admin of this panel to let you in. Try again later."));
+    }
+    if u.banned(chrono::Utc::now().timestamp()) {
+        return Err(AppError::new(axum::http::StatusCode::FORBIDDEN, crate::hosting::ban_text(u.ban.as_ref().unwrap())));
     }
     if let Some(secret) = &u.totp_secret {
         let code = c.code.as_deref().map(str::trim).unwrap_or("");
@@ -407,6 +462,7 @@ pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Ap
         let recovery = if by_app { None } else { verify_recovery(&st, &u.id, code) };
         if !by_app && recovery.is_none() {
             note_fail(&key);
+            crate::guard::wrong_password(&st, &from);
             crate::events::audit(&st, &u.username, "Failed sign-in", "", "wrong two-factor code");
             tokio::time::sleep(Duration::from_millis(700)).await;
             return Err(AppError::new(axum::http::StatusCode::UNAUTHORIZED, "That code isn't right. Check the time on your phone, or use a recovery code."));
@@ -416,6 +472,7 @@ pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Ap
         }
     }
     clear_fails(&key);
+    crate::guard::signed_in(&from, &u.id, u.role == Role::Admin);
     crate::events::audit(&st, &u.username, "Signed in", "", "");
     Ok(signed_in(&st, &u))
 }
@@ -423,7 +480,7 @@ pub async fn login(State(st): State<AppState>, Json(c): Json<Credentials>) -> Ap
 /// Sign this user in, and tell the browser who they are.
 pub fn signed_in(st: &AppState, u: &User) -> axum::response::Response {
     let token = st.sessions.create(&u.id);
-    ([(SET_COOKIE, session_cookie(&token, SESSION_LIFETIME.as_secs()))], Json(PublicUser::from(u))).into_response()
+    ([(SET_COOKIE, session_cookie(&token, SESSION_LIFETIME.as_secs()))], Json(myself(st, u))).into_response()
 }
 
 /// A password hash that belongs to nobody.
@@ -454,8 +511,8 @@ pub async fn logout(State(st): State<AppState>, headers: HeaderMap) -> impl Into
     ([(SET_COOKIE, session_cookie("", 0))], Json(serde_json::json!({ "ok": true })))
 }
 
-pub async fn me(user: AuthUser) -> Json<PublicUser> {
-    Json(PublicUser::from(&user.0))
+pub async fn me(State(st): State<AppState>, user: AuthUser) -> Json<PublicUser> {
+    Json(myself(&st, &user.0))
 }
 
 /// The user accepted the first-time disclaimer.
@@ -468,7 +525,7 @@ pub async fn accept_disclaimer(State(st): State<AppState>, user: AuthUser) -> Ap
     })?;
     crate::events::audit(&st, &user.0.username, "Accepted the disclaimer", "", "");
     let u = st.store.read(|d| d.users.iter().find(|u| u.id == id).cloned()).ok_or_else(AppError::unauthorized)?;
-    Ok(Json(PublicUser::from(&u)))
+    Ok(Json(myself(&st, &u)))
 }
 
 #[derive(Deserialize)]
@@ -510,6 +567,10 @@ pub struct NewUser {
     permissions: Option<Vec<String>>,
     #[serde(default)]
     limits: Limits,
+    #[serde(default)]
+    plan: String,
+    #[serde(default)]
+    note: String,
 }
 
 fn clean_permissions(p: Vec<String>) -> Vec<String> {
@@ -520,8 +581,10 @@ pub async fn create_user(State(st): State<AppState>, user: AuthUser, Json(n): Js
     user.require_admin()?;
     let username = valid_username(&n.username)?;
     valid_password(&n.password)?;
-    let email = if n.email.trim().is_empty() { String::new() } else { crate::register::valid_email(&n.email, false)? };
+    let email = if n.email.trim().is_empty() { String::new() } else { crate::register::valid_email(&n.email, &crate::register::Emails::Any)? };
     let mut new = User {
+        plan: n.plan,
+        note: crate::hosting::clean_note(&n.note)?,
         email,
         disclaimer: 0,
         id: uuid::Uuid::new_v4().to_string(),
@@ -541,6 +604,9 @@ pub async fn create_user(State(st): State<AppState>, user: AuthUser, Json(n): Js
         if crate::register::email_taken(d, &new.email, "") {
             return Err(AppError::conflict("Another account uses that email"));
         }
+        if !new.plan.is_empty() && d.plan(&new.plan).is_none() {
+            return Err(AppError::bad("Pick a plan from the list"));
+        }
         d.users.push(new.clone());
         Ok(())
     })??;
@@ -559,6 +625,9 @@ pub struct UserUpdate {
     #[serde(default)]
     reset_2fa: bool,
     limits: Option<Limits>,
+    /// An empty one takes the plan away.
+    plan: Option<String>,
+    note: Option<String>,
 }
 
 pub async fn update_user(
@@ -577,14 +646,18 @@ pub async fn update_user(
     };
     let email = match u.email.as_deref().map(str::trim) {
         Some("") => Some(String::new()),
-        Some(e) => Some(crate::register::valid_email(e, false)?),
+        Some(e) => Some(crate::register::valid_email(e, &crate::register::Emails::Any)?),
         None => None,
     };
+    let note = u.note.as_deref().map(crate::hosting::clean_note).transpose()?;
     let result = st.store.write(|d| -> ApiResult<User> {
+        if u.plan.as_deref().is_some_and(|p| !p.is_empty() && d.plan(p).is_none()) {
+            return Err(AppError::bad("Pick a plan from the list"));
+        }
         if email.as_deref().is_some_and(|e| crate::register::email_taken(d, e, &id)) {
             return Err(AppError::conflict("Another account uses that email"));
         }
-        let admins = d.users.iter().filter(|x| x.role == Role::Admin && !x.waiting).count();
+        let admins = d.users.iter().filter(|x| x.role == Role::Admin && !x.waiting && !x.banned(chrono::Utc::now().timestamp())).count();
         let target = d.users.iter_mut().find(|x| x.id == id).ok_or_else(|| AppError::not_found("No such user"))?;
         if let Some(r) = u.role {
             if target.role == Role::Admin && r != Role::Admin && admins <= 1 {
@@ -612,11 +685,23 @@ pub async fn update_user(
         if let Some(l) = u.limits {
             l.put(target)?;
         }
+        let mut other_plan = false;
+        if let Some(p) = u.plan.filter(|p| *p != target.plan) {
+            other_plan = !p.is_empty();
+            target.plan = p;
+            target.plan_request = None;
+        }
+        if let Some(n) = note {
+            target.note = n;
+        }
         let target = target.clone();
         // A new number of days counts from the next renewal.
         let (all, now) = (d.clone(), chrono::Utc::now().timestamp());
         for s in d.servers.iter_mut().filter(|s| s.owner == target.id) {
             crate::limits::set_expiry(&all, s, None, now);
+        }
+        if other_plan {
+            crate::limits::start_plan(d, &target.id, now);
         }
         crate::limits::give_disks(d);
         Ok(target)
@@ -641,6 +726,7 @@ pub async fn delete_user(State(st): State<AppState>, user: AuthUser, Path(id): P
     }
     // Signed out and without their API keys first, so nothing new starts meanwhile.
     let theirs = st.store.write(|d| {
+        crate::hosting::keep_ban(d, &id);
         d.users.retain(|u| u.id != id);
         let theirs: Vec<_> = d.servers.iter().filter(|s| s.owner == id).cloned().collect();
         for s in d.servers.iter_mut().filter(|s| s.owner == id) {
@@ -734,6 +820,9 @@ pub struct PasswordBody {
 
 pub async fn twofa_off(State(st): State<AppState>, user: AuthUser, Json(b): Json<PasswordBody>) -> ApiResult<Json<serde_json::Value>> {
     user.require_session()?;
+    if st.store.read(|d| d.settings.require_2fa) {
+        return Err(AppError::bad("This panel needs two-factor sign-in for everyone, so it can't be turned off"));
+    }
     if !verify_password(&b.password, &user.0.password_hash) {
         return Err(AppError::bad("Your password is wrong"));
     }
