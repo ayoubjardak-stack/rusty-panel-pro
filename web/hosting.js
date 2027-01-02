@@ -26,6 +26,29 @@ function agoText(t) {
 const planSize = (p) => [plural(p.servers, "server"), `${gb(p.memory_mb)} of memory`, p.cpu ? coresText(p.cpu) : "no processor limit", p.disk_mb ? `${gb(p.disk_mb)} of disk` : "no disk limit"];
 const renewText = (days) => (days ? `Renewed ${everyDays(days)}` : "Never has to be renewed");
 
+// ---------- a server's own timer for when nobody is on ----------
+function idleForm(s) {
+  const i = s.idle;
+  if (!i || !i.can) return "";
+  const on = i.after != null, most = i.most;
+  return `<form class="idle-form" id="idle-f">${switchRow("on", on, "Stop when nobody is playing", most ? `${team() === state.look.company_name ? esc(team()) : "This panel"} stops it after ${plural(most, "minute")}. You can pick a shorter time.` : "It keeps its files. Press Start to play again.")}
+    <div class="row" id="idle-n"><input name="minutes" type="number" min="5" max="${most || 10080}" value="${i.after || Math.min(10, most || 10)}" required aria-label="Minutes"><span>minutes with nobody on</span></div>
+    <button class="btn-primary btn-sm">Save</button></form>`;
+}
+function bindIdle(s, after) {
+  const f = $("#idle-f");
+  if (!f) return;
+  const most = s.idle.most, draw = () => { $("#idle-n").style.display = f.on.checked ? "" : "none"; f.minutes.disabled = !f.on.checked; };
+  f.on.disabled = !!most; f.on.onchange = draw; draw();
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const n = f.on.checked ? Number(f.minutes.value) : 0;
+    // The same as the panel's own time: then it follows that, also when it changes.
+    const r = await run(() => api("PUT", `/servers/${s.id}/idle`, { minutes: n === (s.idle.given || 0) ? null : n }), n ? `It stops after ${plural(n, "minute")} with nobody on it` : "It stays on with nobody on it");
+    if (r) { s.idle = r; after && after(); }
+  };
+}
+
 // ---------- customers ----------
 async function pageCustomers() {
   if (!isAdmin()) { location.hash = "#/"; return; }
@@ -157,9 +180,10 @@ async function setHosting(st) {
         ${field("support_contact", "Support contact", "- an email, a link that starts with https://, or a phone number", st.support_contact, 'maxlength="200" placeholder="Can stay empty"')}
         <label><span><b>Message on the sign-in page</b></span><textarea name="login_message" rows="3" maxlength="1000" placeholder="Can stay empty">${esc(st.login_message)}</textarea></label></div>
       <div class="card"><h2>Servers nobody plays on</h2>
-        ${switchRow("idle_on", st.idle_minutes > 0, "Stop a server when nobody is playing", "This frees its memory. The customer presses Start to play again.")}
-        <div id="h-idle">${field("idle_minutes", "Minutes with nobody on", "", st.idle_minutes || 30, 'type="number" min="5" max="10080" required')}</div>
-        <p class="muted small">Only customers' servers. It never stops while somebody plays, and a server that can't say how many are on keeps running. Bots, proxies, the servers behind a proxy and admins' own servers keep running too. A plan can have its own time.</p>
+        ${switchRow("idle_on", st.idle_minutes > 0, "Stop a server when nobody is playing", "This frees its memory. Press Start to play again.")}
+        <div id="h-idle">${field("idle_minutes", "Minutes with nobody on", "", st.idle_minutes || 10, 'type="number" min="5" max="10080" required')}
+          ${switchRow("idle_admins", st.idle_minutes ? st.idle_admins : true, "Admins' own servers too", "When it's off, only customers' servers stop.")}</div>
+        <p class="muted small">A server never stops while somebody plays, and keeps its files when it stops. One that can't say how many are on keeps running, and so do bots, proxies and the servers behind a proxy. A plan can have its own time, and so can each server, in its Schedule tab.</p>
         <h2 style="margin-top:22px">Safe accounts</h2>
         ${switchRow("require_2fa", st.require_2fa, "Everyone needs two-factor sign-in", "Who doesn't have it turns it on at their next visit. Turn on your own first, in My account.")}</div></div>
     <div class="save-bar"><button class="btn-primary">Save</button></div></form>`;
@@ -167,7 +191,7 @@ async function setHosting(st) {
   f.idle_on.onchange = draw; draw();
   f.onsubmit = async (e) => {
     e.preventDefault();
-    const ok = await saveSettings({ company_name: f.company_name.value, support_contact: f.support_contact.value, login_message: f.login_message.value, idle_minutes: f.idle_on.checked ? Number(f.idle_minutes.value) : 0, require_2fa: f.require_2fa.checked });
+    const ok = await saveSettings({ company_name: f.company_name.value, support_contact: f.support_contact.value, login_message: f.login_message.value, idle_minutes: f.idle_on.checked ? Number(f.idle_minutes.value) : 0, ...(f.idle_on.checked ? { idle_admins: f.idle_admins.checked } : {}), require_2fa: f.require_2fa.checked });
     if (ok) { await loadLook(); pageSettings("hosting"); }
   };
   $("#p-new").onclick = () => planModal(null, st);

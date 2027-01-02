@@ -228,7 +228,7 @@ pub fn describe(d: &Data, cfg: &ServerConfig) -> Value {
     json!({
         "owner": cfg.owner, "owner_name": d.user(&cfg.owner).map(|u| u.username.clone()),
         "expires_at": cfg.expires_at, "renew_days": renew_days(d, cfg), "size": size_of(&d.computer, cfg).filter(|_| d.settings.renew_auto && limited_owner(d, cfg).is_some_and(|u| own_days(d, u).is_none())).map(|i| ["small", "middle", "big"][i]), "deleted_at": deleted_at(d, cfg),
-        "self_renew": limited_owner(d, cfg).is_none_or(|u| self_renew(d, u)), "owner_banned": banned_owner(d, cfg).is_some(), "idle_minutes": crate::idle::minutes(d, cfg),
+        "self_renew": limited_owner(d, cfg).is_none_or(|u| self_renew(d, u)), "owner_banned": banned_owner(d, cfg).is_some(), "idle": crate::idle::about(d, cfg),
     })
 }
 

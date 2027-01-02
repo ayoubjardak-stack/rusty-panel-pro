@@ -194,6 +194,7 @@ pub fn describe(method: &str, path: &str) -> Option<(String, String)> {
         ("POST", ["servers", _, "backups", _, "restore"]) => "Restored a backup",
         ("DELETE", ["servers", _, "backups", _]) => "Deleted a backup",
         ("POST", ["servers", _, "addons", ..]) => "Changed add-ons",
+        ("PUT", ["servers", _, "idle"]) => "Changed when a server stops with nobody on it",
         ("POST", ["plans"]) => "Added a plan",
         ("PUT", ["plans", _]) => "Changed a plan",
         ("DELETE", ["plans", _]) => "Deleted a plan",

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0-beta.5
+
+- A timer that stops a server when nobody is on it: 10 minutes, or your own time. Each server can have its own.
+- Find it on a server's page under Timers, or in its Schedule tab. The page counts down the minutes while nobody is on. The server keeps its files.
+- It works for admins' own servers too, with a switch in Admin settings, Hosting.
+- A customer can make the time of their server shorter than yours, not longer.
+- After an update nothing changes until you turn it on.
+
 ## 0.1.0-beta.4
 
 - Made for hosting companies: plans with a price, a page of all your customers, bans, auto ban, and servers that stop when nobody plays.

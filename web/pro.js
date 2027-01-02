@@ -67,7 +67,12 @@ function renewHtml(s) {
 // About stopping with nobody on. The server's own page also says when that happens.
 function idleHtml(s, page = false) {
   if (s.idle_stopped) return `<div class="renew">${ico("clock")}<span>Nobody was playing, so it stopped. Press Start to play again.</span></div>`;
-  return page && s.idle_minutes && s.status === "running" ? `<div class="muted small idle-line">It stops after ${plural(s.idle_minutes, "minute")} with nobody on it.</div>` : "";
+  const i = s.idle;
+  if (!i || i.after == null || s.status !== "running") return "";
+  if (i.silent) return page ? `<div class="renew">${ico("clock")}<span>It can't say how many players are on, so it stays on.</span></div>` : "";
+  // Counted down in whole minutes, so the page isn't drawn again every second.
+  const left = i.left != null && !s.players.length ? plural(Math.max(1, Math.ceil(i.left / 60)), "minute") : "";
+  return left ? `<div class="renew">${ico("clock")}<span>Nobody is on. It stops in ${left}.</span></div>` : page ? `<div class="muted small idle-line">It stops after ${plural(i.after, "minute")} with nobody on it.</div>` : "";
 }
 function bindRenew(root, after) {
   $$("[data-renew]", root).forEach((b) => (b.onclick = async () => {

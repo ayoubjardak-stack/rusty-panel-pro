@@ -2,12 +2,15 @@
 //! full power with nobody on them.
 //!
 //! A server only stops when it says itself that nobody is on. When it can't be asked, or doesn't
-//! answer, it keeps running. Bots, proxies, servers behind a proxy and admins' own servers never
-//! stop this way.
+//! answer, it keeps running. Bots, proxies and servers behind a proxy never stop this way.
 
+use crate::auth::AuthUser;
+use crate::error::{ApiResult, AppError};
 use crate::runtime::{Runtime, Status};
 use crate::store::{Data, Edition, Role, ServerConfig, User};
 use crate::AppState;
+use axum::extract::{Path, State};
+use axum::Json;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -26,23 +29,73 @@ pub fn for_user(d: &Data, u: &User) -> Option<u32> {
     Some(d.plan(&u.plan).and_then(|p| p.idle_minutes).unwrap_or(d.settings.idle_minutes)).filter(|n| *n > 0)
 }
 
-/// After how many minutes without players this server stops. None: it never does.
-pub fn minutes(d: &Data, cfg: &ServerConfig) -> Option<u32> {
-    let n = for_user(d, d.user(&cfg.owner)?)?;
-    let asks = match cfg.edition {
+/// Can this server be asked how many are on, and may it stop alone?
+fn can(d: &Data, cfg: &ServerConfig) -> bool {
+    match cfg.edition {
         Edition::Bot => false,
         Edition::Game => crate::games::get(&cfg.flavor).is_some_and(|g| g.counts_players()),
         // An uploaded jar or Pumpkin answers a server list like any Java server, or keeps running.
         _ => !proxy(cfg) && !d.servers.iter().any(|s| s.proxy_servers.contains(&cfg.id)),
+    }
+}
+
+/// What counts for this server when it has no time of its own.
+fn given(d: &Data, cfg: &ServerConfig) -> Option<u32> {
+    match d.user(&cfg.owner).filter(|u| u.role != Role::Admin) {
+        Some(u) => for_user(d, u),
+        None => Some(d.settings.idle_minutes).filter(|n| *n > 0 && d.settings.idle_admins),
+    }
+}
+
+/// After how many minutes without players this server stops. None: it never does.
+pub fn minutes(d: &Data, cfg: &ServerConfig) -> Option<u32> {
+    let customers = crate::limits::limited_owner(d, cfg).is_some();
+    let n = match (cfg.idle_minutes, given(d, cfg)) {
+        // A customer can make it stop sooner than the company says, not later.
+        (Some(own), Some(most)) if customers => Some(if own == 0 { most } else { own.min(most) }),
+        (Some(own), _) => Some(own).filter(|n| *n > 0),
+        (None, n) => n,
     };
-    asks.then_some(n)
+    n.filter(|_| can(d, cfg))
+}
+
+/// What a server's page shows about this.
+pub fn about(d: &Data, cfg: &ServerConfig) -> Value {
+    let after = minutes(d, cfg);
+    let (left, mute) = WATCH.lock().unwrap().get(&cfg.id).map_or((None, false), |w| {
+        // Once it didn't answer there's nothing to count down to.
+        let left = w.empty.filter(|_| w.told.is_none()).zip(after).map(|((t, _), n)| (n as u64 * minute()).saturating_sub(t.elapsed().as_secs()));
+        (left, w.told.is_some())
+    });
+    json!({ "can": can(d, cfg), "own": cfg.idle_minutes, "given": given(d, cfg), "most": given(d, cfg).filter(|_| crate::limits::limited_owner(d, cfg).is_some()), "after": after, "left": left, "silent": mute })
+}
+
+#[derive(serde::Deserialize)]
+pub struct Own {
+    /// None follows the panel, 0 is never.
+    minutes: Option<u32>,
+}
+
+pub async fn set(State(st): State<AppState>, user: AuthUser, Path(id): Path<String>, Json(b): Json<Own>) -> ApiResult<Json<Value>> {
+    user.require_server(&id)?;
+    if b.minutes.is_some_and(|n| !crate::hosting::idle_ok(n)) {
+        return Err(AppError::bad("Pick 5 to 10080 minutes, or 0 for never"));
+    }
+    st.store.write(|d| -> ApiResult<Json<Value>> {
+        let at = d.servers.iter().position(|s| s.id == id).ok_or_else(|| AppError::not_found("No such server"))?;
+        if b.minutes.is_some() && !can(d, &d.servers[at]) {
+            return Err(AppError::bad("This kind of server doesn't stop by itself"));
+        }
+        d.servers[at].idle_minutes = b.minutes;
+        Ok(Json(about(d, &d.servers[at])))
+    })?
 }
 
 #[derive(Default)]
 struct Watch {
     /// Since when nobody is on, and which run of the server that was.
     empty: Option<(Instant, Option<i64>)>,
-    /// It was told once in this run that it can't be asked.
+    /// The run in which it couldn't be asked. It was told once then.
     told: Option<i64>,
     /// Seconds at full power with nobody on.
     busy: u32,
@@ -87,6 +140,10 @@ async fn look(st: &AppState, cfg: &ServerConfig, rt: &Arc<Runtime>, after: u32) 
     let since = {
         let mut w = WATCH.lock().unwrap();
         let w = w.entry(cfg.id.clone()).or_default();
+        // A new run can answer again.
+        if w.told != run {
+            w.told = None;
+        }
         if !on || somebody {
             w.empty = None;
             return;
@@ -125,6 +182,7 @@ async fn look(st: &AppState, cfg: &ServerConfig, rt: &Arc<Runtime>, after: u32) 
             return;
         }
     }
+    WATCH.lock().unwrap().entry(cfg.id.clone()).or_default().told = None;
     // Everything can have changed while it was asked: a restart, another plan, a player.
     let same = rt.status() == Status::Running && *rt.started_at.lock().unwrap() == run && rt.players.lock().unwrap().is_empty();
     if !same || st.store.read(|d| d.servers.iter().find(|s| s.id == cfg.id).and_then(|s| minutes(d, s))).is_none_or(|n| n > after) {
@@ -291,7 +349,36 @@ mod tests {
         assert_eq!(minutes(&d, &mine), None);
         d.users[1].plan.clear();
         assert_eq!(minutes(&d, &s("u", Edition::Bedrock, "bedrock")), Some(30));
-        for never in [s("a", Edition::Java, "paper"), s("", Edition::Java, "paper"), s("u", Edition::Bot, "python"), s("u", Edition::Java, "velocity"), s("u", Edition::Java, "waterdogpe"), s("u", Edition::Game, "unknown")] {
+        // Admins' own servers only when that's on, and each can have its own time.
+        for who in ["a", ""] {
+            let mut own = s(who, Edition::Java, "paper");
+            assert_eq!(minutes(&d, &own), None);
+            own.idle_minutes = Some(10);
+            assert_eq!(minutes(&d, &own), Some(10));
+            d.settings.idle_admins = true;
+            own.idle_minutes = None;
+            assert_eq!(minutes(&d, &own), Some(30));
+            own.idle_minutes = Some(0);
+            assert_eq!(minutes(&d, &own), None);
+            own.idle_minutes = Some(90);
+            assert_eq!(minutes(&d, &own), Some(90));
+            d.settings.idle_admins = false;
+        }
+        // A customer's own time can only be shorter.
+        for (own, is) in [(0, 30), (5, 5), (90, 30)] {
+            let mut x = mine.clone();
+            x.idle_minutes = Some(own);
+            assert_eq!(minutes(&d, &x), Some(is));
+        }
+        d.settings.idle_minutes = 0;
+        let mut x = mine.clone();
+        x.idle_minutes = Some(90);
+        assert_eq!(minutes(&d, &x), Some(90), "the company has no rule");
+        x.idle_minutes = Some(0);
+        assert_eq!(minutes(&d, &x), None);
+        d.settings.idle_minutes = 30;
+        d.settings.idle_admins = true;
+        for never in [s("u", Edition::Bot, "python"), s("u", Edition::Java, "velocity"), s("u", Edition::Java, "waterdogpe"), s("u", Edition::Game, "unknown")] {
             assert_eq!(minutes(&d, &never), None, "{}", never.flavor);
         }
         let mut proxy = s("u", Edition::Java, "velocity");

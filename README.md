@@ -30,7 +30,7 @@ It installs Docker and Docker Compose when they're missing, starts the panel and
 - **Customers.** One page with everyone who has an account: who is online, when they were last here, their plan and what they use. A customer can't see or reach another customer's server.
 - **Renewing.** A customer's server stops when it isn't renewed in time, and keeps its files unless you choose otherwise. Each plan has its own number of days. Customers press Renew themselves, or only you do, like after a payment. Without a plan it's every 3 days, or Auto: big servers renew sooner and small ones later. Admins' servers never have to be renewed.
 - **Creating accounts.** Switch this on in Admin settings, New accounts, and the sign-in page gets a button to create an account. You let each person in first, or turn on Auto accept.
-- **Stopping empty servers.** A customer's server can stop by itself when nobody has played for as many minutes as you pick.
+- **Stopping empty servers.** A server can stop by itself when nobody is on it: after 10 minutes, or your own time. Set it for all servers in Admin settings, Hosting, or for one server under Timers on its page.
 - **Bans.** Ban a customer for some days or for good, and let Auto ban block addresses that try too many passwords.
 - **Games.** Minecraft Java and Bedrock are built in, with plugins, mods and proxies. [Rust and Palworld](games) are extensions that the panel downloads from GitHub. You can [make one for another game](docs/GAMES.md) with three small text files.
 - **Bots.** Discord bots and other programs in Python, Node.js, Rust, Go or Java. You can switch them off.
@@ -79,7 +79,7 @@ It's off until you switch it on in Admin settings, New accounts. A new account i
 
 ## When a server stops by itself
 
-Only customers' servers do, and only when the server itself says that nobody is on. Java servers are asked the way the game's server list does it, Bedrock servers with `list`, and Rust and Palworld through their own consoles. A server that doesn't answer keeps running, like one with `enable-status=false`. So do bots, proxies, the servers behind a proxy and admins' own servers. After a restart of the panel the minutes start again.
+Only when you turned that on, and only when the server itself says that nobody is on. Its files stay. Java servers are asked the way the game's server list does it, Bedrock servers with `list`, and Rust and Palworld through their own consoles. A server that doesn't answer keeps running, like one with `enable-status=false`. So do bots, proxies and the servers behind a proxy. Admins' own servers have a switch of their own. A customer can pick a shorter time than yours for their server, not a longer one. After a restart of the panel the minutes start again.
 
 ## How the disk limit works
 

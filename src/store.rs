@@ -244,6 +244,10 @@ pub struct ServerConfig {
     /// When it stops unless its owner renews it.
     #[serde(default)]
     pub expires_at: Option<i64>,
+    /// This server's own minutes without players before it stops. Empty follows the panel or the
+    /// owner's plan, 0 is never.
+    #[serde(default)]
+    pub idle_minutes: Option<u32>,
     /// The end time that the owner was last warned about.
     #[serde(default)]
     pub warned_for: i64,
@@ -403,6 +407,7 @@ impl ServerConfig {
             owner: String::new(),
             uid: 0,
             expires_at: None,
+            idle_minutes: None,
             warned_for: 0,
             ports: BTreeMap::new(),
             more_ports: Vec::new(),
@@ -545,6 +550,9 @@ pub struct Settings {
     /// Customers' servers stop after this many minutes without players. 0 is never.
     #[serde(default)]
     pub idle_minutes: u32,
+    /// Admins' own servers stop after that time too.
+    #[serde(default)]
+    pub idle_admins: bool,
     /// Block an internet address for a while after too many wrong passwords or new accounts.
     #[serde(default)]
     pub auto_ban: bool,
@@ -710,6 +718,7 @@ impl Default for Settings {
             email_domains: Vec::new(),
             default_plan: String::new(),
             idle_minutes: 0,
+            idle_admins: false,
             auto_ban: false,
             auto_ban_tries: default_ban_tries(),
             auto_ban_minutes: default_ban_minutes(),

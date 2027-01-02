@@ -390,3 +390,4 @@ textarea { width: 100%; box-sizing: border-box; }
   .u-row { grid-template-columns: 38px 1fr auto; row-gap: 6px; } .u-row .u-plan { grid-column: 2 / -1; grid-row: 2; } .u-row .u-seen { grid-column: 3; grid-row: 1; text-align: right; } .u-row .u-act { grid-column: 2 / -1; grid-row: 3; justify-content: flex-start; }
   .u-tools input { width: 100%; } .u-tools .seg button { padding: 6px 9px; } .u-list { padding: 6px 14px; }
 }
+.idle-form { display: flex; align-items: center; gap: 10px 18px; flex-wrap: wrap; } .idle-form .switch-row { margin: 0; flex: 1 1 260px; } .idle-form input[type=number] { width: 90px; margin: 0; } .modal .idle-form { padding: 12px 14px; margin-bottom: 14px; border: 1px solid var(--line); border-radius: var(--r2); }

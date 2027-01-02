@@ -48,17 +48,22 @@ pub async fn write_down(st: AppState) {
     let mut tick = tokio::time::interval(Duration::from_secs(300));
     loop {
         tick.tick().await;
-        let seen = HERE.lock().unwrap().clone();
-        if st.store.read(|d| d.users.iter().any(|u| seen.get(&u.id).is_some_and(|(t, _)| *t > u.last_seen))) {
-            let _ = st.store.write(|d| {
-                for u in d.users.iter_mut() {
-                    u.last_seen = seen.get(&u.id).map_or(0, |(t, _)| *t).max(u.last_seen);
-                }
-                // Who is gone for an hour doesn't have to stay in memory.
-                HERE.lock().unwrap().retain(|_, (t, _)| *t > now() - 3600);
-            });
-        }
+        save_seen(&st);
     }
+}
+
+/// Also when the panel stops, so an update doesn't forget who was here.
+pub fn save_seen(st: &AppState) {
+    let seen = HERE.lock().unwrap().clone();
+    if st.store.read(|d| d.users.iter().any(|u| seen.get(&u.id).is_some_and(|(t, _)| *t > u.last_seen))) {
+        let _ = st.store.write(|d| {
+            for u in d.users.iter_mut() {
+                u.last_seen = seen.get(&u.id).map_or(0, |(t, _)| *t).max(u.last_seen);
+            }
+        });
+    }
+    // Who is gone for an hour doesn't have to stay in memory.
+    HERE.lock().unwrap().retain(|_, (t, _)| *t > now() - 3600);
 }
 
 // ---------- addresses ----------
@@ -122,6 +127,7 @@ pub fn may_enter(st: &AppState, from: &str) -> ApiResult<()> {
 }
 
 pub fn signed_in(from: &str, user: &str, admin: bool) {
+    here(user);
     let mut s = SEEN.lock().unwrap();
     s.wrong.remove(from);
     if s.good.len() > 5000 {

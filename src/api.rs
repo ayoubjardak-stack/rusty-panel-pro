@@ -1383,7 +1383,7 @@ fn settings_json(s: &Settings) -> Value {
         "user_create": s.user_create, "max_servers": s.max_servers, "max_memory_mb": s.max_memory_mb, "max_cpu": s.max_cpu, "max_disk_mb": s.max_disk_mb, "limits_auto": s.limits_auto, "auto_users": s.auto_users,
         "renew_days": s.renew_days, "renew_auto": s.renew_auto, "renew_sizes": s.renew_sizes, "expired_action": s.expired_action, "delete_after_days": s.delete_after_days, "user_ports": [s.user_ports.0, s.user_ports.1],
         "company_name": s.company_name, "support_contact": s.support_contact, "require_2fa": s.require_2fa, "email_domains": s.email_domains,
-        "default_plan": s.default_plan, "idle_minutes": s.idle_minutes, "auto_ban": s.auto_ban, "auto_ban_tries": s.auto_ban_tries, "auto_ban_minutes": s.auto_ban_minutes, "busy_hours": s.busy_hours,
+        "default_plan": s.default_plan, "idle_minutes": s.idle_minutes, "idle_admins": s.idle_admins, "auto_ban": s.auto_ban, "auto_ban_tries": s.auto_ban_tries, "auto_ban_minutes": s.auto_ban_minutes, "busy_hours": s.busy_hours,
         "register_on": s.register_on, "register_approve": s.register_approve, "register_gmail_only": s.register_gmail_only, "register_max": s.register_max,
         "bots_enabled": s.bots_enabled, "hidden_types": s.hidden_types, "stores": s.stores,
         "default_memory_mb": s.default_memory_mb, "max_backups": s.max_backups,
@@ -1434,6 +1434,7 @@ pub struct SettingsBody {
     email_domains: Option<Vec<String>>,
     default_plan: Option<String>,
     idle_minutes: Option<u32>,
+    idle_admins: Option<bool>,
     auto_ban: Option<bool>,
     auto_ban_tries: Option<u32>,
     auto_ban_minutes: Option<u32>,
@@ -1590,7 +1591,7 @@ pub async fn put_settings(State(st): State<AppState>, user: AuthUser, Json(b): J
         if let Some(v) = b.user_create {
             s.user_create = v;
         }
-        for (to, new) in [(&mut s.register_on, b.register_on), (&mut s.register_approve, b.register_approve), (&mut s.register_gmail_only, b.register_gmail_only), (&mut s.require_2fa, b.require_2fa), (&mut s.auto_ban, b.auto_ban)] {
+        for (to, new) in [(&mut s.register_on, b.register_on), (&mut s.register_approve, b.register_approve), (&mut s.register_gmail_only, b.register_gmail_only), (&mut s.require_2fa, b.require_2fa), (&mut s.auto_ban, b.auto_ban), (&mut s.idle_admins, b.idle_admins)] {
             if let Some(v) = new {
                 *to = v;
             }

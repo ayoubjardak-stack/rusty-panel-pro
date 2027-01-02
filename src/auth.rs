@@ -155,7 +155,7 @@ pub fn permission_for(method: &str, path: &str) -> Option<&'static str> {
         (Some("command"), _) => "commands",
         (Some("files"), _) => "files",
         (Some("backups"), _) => "backups",
-        (Some("schedules"), true) => "schedule",
+        (Some("schedules" | "idle"), true) => "schedule",
         (Some("properties" | "beta-apis" | "waterdog"), true) => "config",
         (Some("variables"), _) => "config",
         (Some("game"), _) => "config",

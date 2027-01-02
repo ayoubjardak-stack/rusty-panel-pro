@@ -1135,18 +1135,21 @@ async function addPreset(s, p) {
 }
 
 /// The quick timer menu next to the power buttons.
-function timerMenu(s, after) {
+async function timerMenu(s, after) {
+  Object.assign(s, { idle: (await api("GET", "/servers/" + s.id)).idle });
   const m = modal(`<h2>Timers for ${esc(s.name)}</h2>
     <p class="muted small">Pick one. Repeating timers keep going until you turn them off in the Schedule tab. One-time timers run once. Restarts and stops warn players in chat 30 seconds before.</p>
-    <div class="preset-grid">${PRESETS.map((p, i) => `<button class="preset ${p.once ? "once" : ""}" data-p="${i}"><b>${esc(p.label)}</b><span>${p.once ? "One time" : "Repeats"}</span></button>`).join("")}</div>
+    ${idleForm(s)}<div class="preset-grid">${PRESETS.map((p, i) => `<button class="preset ${p.once ? "once" : ""}" data-p="${i}"><b>${esc(p.label)}</b><span>${p.once ? "One time" : "Repeats"}</span></button>`).join("")}</div>
     <div class="modal-foot"><button data-close>Close</button><button class="btn-primary" id="custom-timer">Make your own...</button></div>`);
+  bindIdle(s, () => { closeModal(); after && after(); });
   $$("[data-p]", m).forEach((b) => (b.onclick = async () => { if (await addPreset(s, PRESETS[Number(b.dataset.p)])) { closeModal(); after && after(); } }));
   $("#custom-timer", m).onclick = () => { closeModal(); scheduleModal(s, null, after || (() => {})); };
 }
 
 async function tabSchedule(s) {
   const { schedules } = await api("GET", `/servers/${s.id}/schedules`);
-  $("#tab").innerHTML = `<div class="card"><div class="card-head"><h2>Quick timers</h2><span class="muted small">One click sets it up. Restarts and stops warn players 30 seconds before.</span></div>
+  Object.assign(s, { idle: (await api("GET", "/servers/" + s.id)).idle });
+  $("#tab").innerHTML = `${s.idle && s.idle.can ? `<div class="card"><h2>Nobody on it</h2>${idleForm(s)}</div>` : ""}<div class="card"><div class="card-head"><h2>Quick timers</h2><span class="muted small">One click sets it up. Restarts and stops warn players 30 seconds before.</span></div>
     <div class="preset-grid">${PRESETS.map((p, i) => `<button class="preset ${p.once ? "once" : ""}" data-p="${i}"><b>${esc(p.label)}</b><span>${p.once ? "One time" : "Repeats"}</span></button>`).join("")}</div></div>
     <div class="card"><div class="card-head"><h2>Scheduled tasks</h2><button class="btn-primary" id="j-new">+ Create new schedule</button></div>
     ${schedules.length ? `<div class="table-wrap"><table><thead><tr><th>Enabled</th><th>Name</th><th>Action</th><th>Command</th><th>Interval</th><th>Next run</th><th></th></tr></thead><tbody>
@@ -1157,6 +1160,7 @@ async function tabSchedule(s) {
       <td class="actions"><button class="btn-sm" data-runj="${j.id}">Run now</button> <button class="btn-sm" data-edj="${j.id}">Edit</button> <button class="btn-sm btn-red" data-delj="${j.id}" data-name="${esc(j.name)}">Delete</button></td></tr>`).join("")}
     </tbody></table></div>` : `<div class="empty">No schedules yet. A schedule can restart the server every few hours, make backups or send commands.</div>`}</div>`;
   const reload = () => tabSchedule(s);
+  bindIdle(s, reload);
   $$("[data-p]").forEach((b) => (b.onclick = async () => { if (await addPreset(s, PRESETS[Number(b.dataset.p)])) reload(); }));
   $("#j-new").onclick = () => scheduleModal(s, null, reload);
   $$("[data-edj]").forEach((b) => (b.onclick = () => scheduleModal(s, schedules.find((j) => j.id === b.dataset.edj), reload)));

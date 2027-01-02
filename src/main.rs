@@ -144,6 +144,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me/disclaimer", post(auth::accept_disclaimer))
         .route("/users", get(auth::list_users).post(auth::create_user))
         .route("/me/email", post(register::change_email))
+        .route("/servers/{id}/idle", put(idle::set))
         .route("/plans", get(hosting::list_plans).post(hosting::add_plan))
         .route("/plans/{id}", put(hosting::change_plan).delete(hosting::remove_plan))
         .route("/me/plan", get(hosting::my_plan).post(hosting::ask_plan).delete(hosting::forget_ask))
@@ -346,6 +347,9 @@ async fn panel() {
     let shutdown = async {
         shutdown_signal().await;
         tracing::info!("The panel is stopping. Servers keep running.");
+        if let Some(st) = STATE.get() {
+            guard::save_seen(st);
+        }
         // Open consoles would keep the panel waiting.
         tokio::spawn(async {
             tokio::time::sleep(Duration::from_secs(3)).await;
