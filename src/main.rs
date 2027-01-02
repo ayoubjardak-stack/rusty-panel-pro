@@ -402,6 +402,7 @@ async fn panel() {
     events::start(state.clone());
     discord::start(state.clone());
     extensions::start_all(&state);
+    tokio::spawn(extensions::helpers::keep(state.clone()));
 
     // Start servers that are set to start with the panel, each after its own delay.
     for cfg in state.store.read(|d| d.servers.clone()).into_iter().filter(|s| s.auto_start) {

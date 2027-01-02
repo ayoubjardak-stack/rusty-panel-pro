@@ -78,6 +78,13 @@
       files: (id, path) => call("servers.files", { id: String(id), path: String(path ?? "") }),
       readFile: (id, path) => call("servers.readFile", { id: String(id), path: String(path) }),
     },
+    helpers: {
+      list: () => call("helpers.list", {}),
+      set: (id, { on = true, secrets = {} } = {}) => { call("helpers.set", { id: String(id), on: !!on, secrets }); },
+      secrets: (id) => call("helpers.secrets", { id: String(id) }),
+      log: (id, lines) => call("helpers.log", { id: String(id), lines: lines === undefined ? 50 : Number(lines) }),
+      remove: (id) => { call("helpers.remove", { id: String(id) }); },
+    },
     fetch: (url, options = {}) => {
       const o = options || {};
       const headers = { ...(o.headers || {}) };
@@ -96,7 +103,7 @@
       },
     },
   };
-  for (const k of ["info", "storage", "servers", "page"]) Object.freeze(panel[k]);
+  for (const k of ["info", "storage", "servers", "helpers", "page"]) Object.freeze(panel[k]);
   Object.freeze(panel);
 
   const def = (name, value) => Object.defineProperty(globalThis, name, { value, enumerable: true, writable: false, configurable: false });

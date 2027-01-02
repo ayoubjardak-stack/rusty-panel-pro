@@ -1,0 +1,171 @@
+<title>playit.gg</title>
+<style>
+  .intro { margin: 0 0 18px; max-width: 70ch; line-height: 1.5; }
+  .head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .head h2 { margin: 0; overflow-wrap: anywhere; }
+  .head .grow { flex: 1; }
+  .state { font-size: 12px; padding: 3px 10px; border-radius: 99px; background: var(--panel-2); color: var(--muted); }
+  .state.good { color: var(--green); } .state.bad { color: var(--red); } .state.wait { color: var(--yellow); }
+  .tunnel { border-top: 1px solid var(--line); padding: 14px 0 0; margin-top: 14px; }
+  .address { font-size: 18px; user-select: all; overflow-wrap: anywhere; margin: 2px 0; }
+  .problem { color: var(--yellow); margin: 6px 0 0; line-height: 1.45; overflow-wrap: anywhere; }
+  .problem.red { color: var(--red); }
+  ol { margin: 14px 0; padding-left: 22px; line-height: 1.6; } li { margin-bottom: 6px; }
+  .pick { user-select: all; }
+  .facts { border-collapse: collapse; width: auto; margin: 6px 0; } .facts td { padding: 4px 18px 4px 0; border: 0; }
+  form.row input { flex: 1; min-width: 220px; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; margin: 14px 0 0; padding: 12px; background: var(--bg); border-radius: 8px; font-size: 12px; }
+  button.small { padding: 5px 11px; }
+</style>
+
+<p class="intro muted">Players join through playit.gg, so you don't open ports on your router. Each server you connect gets playit.gg's own program, in a Docker container of its own next to it.</p>
+<p class="intro muted small" id="terms" hidden>Only admins see this page until you change that in Extensions, Settings. playit.gg's terms don't let a hosting company offer its service to customers without its permission, so ask playit.gg before you open this page to them.</p>
+<div id="list" class="muted">Loading...</div>
+
+<script>
+  // Names and addresses come from others, so they are always shown as text, never as HTML.
+  const el = (tag, text = "", className = "") => Object.assign(document.createElement(tag), { textContent: text, className });
+  const button = (text, className, onclick) => Object.assign(el("button", text, className), { type: "button", onclick });
+  const line = (...parts) => { const li = el("li"); li.append(...parts); return li; };
+  const code = (text) => el("span", text, "mono pick");
+
+  const STATES = {
+    off: ["Off", ""], running: ["Tunnel on", "good"], starting: ["Starting", "wait"], getting: ["Downloading playit.gg", "wait"],
+    waiting: ["Starts with the server", ""], failed: ["Doesn't work", "bad"],
+  };
+  const cards = new Map();   // server id -> { card, draw }
+
+  async function act(name, data, done) {
+    try { await panel.call(name, data); if (done) panel.toast(done); } catch (e) { panel.toast(e.message, true); return false; }
+    await draw();
+    return true;
+  }
+
+  /** What to fill in on playit.gg for a tunnel. */
+  function facts(s) {
+    const box = el("div");
+    for (const p of s.ports) {
+      const t = el("table", "", "facts");
+      for (const [k, v] of [["Tunnel type", p.type], ["Local IP", "127.0.0.1"], ["Local port", String(p.port)]]) {
+        const r = t.insertRow();
+        r.append(el("td", k, "muted"), el("td"));
+        r.cells[1].append(code(v));
+      }
+      box.append(t);
+    }
+    return box;
+  }
+
+  function connectForm(s) {
+    const box = el("div"), ol = el("ol");
+    ol.append(
+      line("Sign in on playit.gg and add an agent of the type Docker. With a new account, start at ", code("playit.gg/account/setup/wizard/new-account/docker/docker-name"), "."),
+      line("Copy the secret key it shows. You can also copy the whole Docker command."),
+      line("Paste it here and press Connect."),
+    );
+    const form = el("form", "", "row"), input = el("input");
+    Object.assign(input, { type: "password", placeholder: "Secret key from playit.gg", autocomplete: "off", required: true });
+    input.setAttribute("aria-label", `Secret key for ${s.name}`);
+    const go = Object.assign(el("button", "Connect", "primary"), { type: "submit" });
+    form.append(input, go);
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      go.disabled = true;
+      if (!(await act("connect", { id: s.id, key: input.value }, `${s.name} is connected`))) go.disabled = false;
+    };
+    box.append(ol, form, el("p", "Each server needs an agent of its own. Free playit.gg accounts have only a few agents and tunnels. A proxy network, like Velocity, needs just one, for the proxy.", "muted small"));
+    return box;
+  }
+
+  function makeCard(s) {
+    const card = el("div", "", "card"), head = el("div", "", "head"), body = el("div"), extra = el("div");
+    card.append(head, body, extra);
+    let open = false, shape = "", sure = false, tunnelText = "";
+
+    const showTunnels = async () => {
+      const box = body.querySelector(".tunnels");
+      if (!box) return;
+      let t;
+      try { t = await panel.call("tunnels", { id: s.id }); } catch (e) { t = { error: e.message }; }
+      const text = JSON.stringify([t, s.ports]);
+      if (text === tunnelText || !box.isConnected) return;
+      tunnelText = text;
+      box.replaceChildren();
+      if (t.error) return box.append(el("p", t.error, "problem"));
+      for (const n of t.notices) box.append(el("p", n, "problem"));
+      for (const x of t.tunnels) {
+        const row = el("div", "", "tunnel");
+        row.append(el("div", `${x.type || "Tunnel"}${x.name ? ": " + x.name : ""}`, "muted small"), el("div", x.address, "address mono"));
+        row.append(x.problem ? el("p", x.problem, "problem") : el("div", "Players join with this address.", "muted small"));
+        box.append(row);
+      }
+      for (const x of t.pending) box.append(el("p", `${x.name || "A tunnel"}: ${x.text}`, "problem"));
+      if (!t.tunnels.length && !t.pending.length) {
+        const row = el("div", "", "tunnel");
+        row.append(el("b", "One more step: make the tunnel"), el("p", "On playit.gg, open this agent, add a tunnel, and fill in:"), facts(s), el("p", "The address for your players then shows here.", "muted small"));
+        box.append(row);
+      }
+    };
+
+    const update = (now) => {
+      s = now;
+      const state = el("span", ...(STATES[s.status] || STATES.off));
+      state.className = "state " + state.className;
+      if (!s.connected) { state.textContent = "Not connected"; state.className = "state"; }
+      const next = JSON.stringify([s.name, s.connected, s.on, s.status, s.error, s.ports]);
+      // Drawn again only when something changed, so a key that's being typed isn't lost.
+      if (next !== shape) {
+        shape = next; tunnelText = ""; sure = false;
+        head.replaceChildren(el("h2", s.name), state, el("span", "", "grow"));
+        body.replaceChildren();
+        if (!s.connected) {
+          const b = button("Connect", open ? "" : "primary", () => { open = !open; shape = ""; update(s); });
+          if (open) b.textContent = "Close";
+          head.append(b);
+          if (open) body.append(connectForm(s));
+          extra.replaceChildren();
+        } else {
+          open = false;
+          head.append(button(s.on ? "Turn off" : "Turn on", s.on ? "small" : "primary small", () => act("switch", { id: s.id, on: !s.on })));
+          const log = button("Log", "small", async () => {
+            if (extra.firstChild) return extra.replaceChildren();
+            try {
+              const lines = await panel.call("log", { id: s.id });
+              extra.replaceChildren(el("pre", lines.join("\n") || "Nothing yet. The program runs while the server runs."));
+            } catch (e) { panel.toast(e.message, true); }
+          });
+          const gone = button("Disconnect", "small", () => {
+            if (!sure) { sure = true; gone.textContent = "Press again to forget the key"; return; }
+            act("disconnect", { id: s.id }, `${s.name} is disconnected`);
+          });
+          head.append(log, gone);
+          if (s.status === "failed") body.append(el("p", s.error, "problem red"), el("p", "It tries again by itself. Log shows more.", "muted small"));
+          if (s.on) body.append(el("div", "", "tunnels"));
+        }
+      }
+      if (s.connected && s.on) showTunnels();
+    };
+    update(s);
+    return { card, update };
+  }
+
+  async function draw() {
+    let servers;
+    try { servers = await panel.call("servers"); } catch (e) {
+      cards.clear();
+      return document.querySelector("#list").replaceChildren(el("p", e.message, "problem red"));
+    }
+    const box = document.querySelector("#list");
+    for (const id of [...cards.keys()]) if (!servers.some((s) => s.id === id)) { cards.get(id).card.remove(); cards.delete(id); }
+    if (!servers.length) return box.replaceChildren(el("p", "There's no server here yet. Make one first, then come back."));
+    if (!cards.size) { box.className = ""; box.replaceChildren(); }
+    for (const s of servers) {
+      if (cards.has(s.id)) cards.get(s.id).update(s);
+      else { const c = makeCard(s); cards.set(s.id, c); box.append(c.card); }
+    }
+  }
+
+  panel.user.then((u) => { document.querySelector("#terms").hidden = !u.admin; });
+  draw();
+  setInterval(draw, 5000);
+</script>

@@ -474,6 +474,17 @@ fn port_of(cfg: &ServerConfig, pack: &Pack, p: &PackPort) -> u16 {
     }
 }
 
+/// The ports players and their games use: (name, protocol, number).
+pub fn named_ports(cfg: &ServerConfig) -> Vec<(String, &'static str, u16)> {
+    let Some(pack) = get(&cfg.flavor) else { return vec![] };
+    let protocol = |p: &str| match p {
+        "udp" => "udp",
+        "both" => "both",
+        _ => "tcp",
+    };
+    pack.ports.iter().filter(|p| !p.private).map(|p| (p.name.clone(), protocol(&p.protocol), port_of(cfg, &pack, p))).collect()
+}
+
 pub fn open_ports(_st: &AppState, cfg: &ServerConfig) -> Vec<crate::docker::Port> {
     let Some(pack) = get(&cfg.flavor) else { return vec![] };
     let mut out = Vec::new();

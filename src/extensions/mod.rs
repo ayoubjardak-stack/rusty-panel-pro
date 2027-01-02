@@ -3,11 +3,13 @@
 //! - `package.rs`: the .zip and its extension.json
 //! - `host.rs` and `prelude.js`: the locked-in process each extension runs in
 //! - this file: starts and stops those processes, and does what they ask, if the owner allowed it
+//! - `helpers.rs`: the program an extension can run in a container next to a server
 //! - `http.rs`: the Extensions page's API, and the pages extensions add
 //!
 //! An extension never gets users, passwords, API keys, tokens or the panel's settings, and it can't
 //! change files: on a Minecraft server a changed file can become a program with the panel's rights.
 
+pub mod helpers;
 pub mod host;
 pub mod http;
 pub mod package;
@@ -603,6 +605,31 @@ impl Live {
                 let (path, list) = (text("path").to_string(), name == "servers.files");
                 st.jail(&cfg).sync(move |root| if list { list_files(root, &path) } else { read_file(root, &path) }).await?
             }
+            "helpers.list" => {
+                need("helpers")?;
+                let list = st.store.read(|d| d.servers.clone());
+                Ok(list.iter().filter(|s| s.edition != Edition::Bot && sees(s)).map(|s| helpers::about(st, &self.id, s)).collect::<Vec<_>>().into())
+            }
+            "helpers.set" | "helpers.remove" | "helpers.secrets" | "helpers.log" => {
+                need("helpers")?;
+                let cfg = not_bot(server()?)?;
+                if name == "helpers.log" {
+                    return Ok(helpers::log(&self.id, &cfg.id, a["lines"].as_f64().unwrap_or(50.0).clamp(1.0, 500.0) as usize).await.into());
+                }
+                // It decides who can reach the server, so it's part of the server's config.
+                may("config")?;
+                if name == "helpers.secrets" {
+                    return Ok(json!(helpers::secrets(st, &self.id, &cfg.id)));
+                }
+                self.limit("changes to helpers", 60, 60)?;
+                let h = m.helper.as_ref().ok_or("extension.json has no \"helper\"")?;
+                let did = if name == "helpers.remove" { helpers::remove(st, &self.id, &cfg.id)? } else { helpers::set(st, &self.id, &cfg.id, h, a)? };
+                if let Some(did) = did {
+                    let by = user.as_ref().map(|u| format!(", asked by {}", u.username)).unwrap_or_default();
+                    crate::events::audit(st, &who, did, &cfg.id, &format!("{}{by}", h.image));
+                }
+                Ok(Value::Null)
+            }
             "fetch" => {
                 need("network")?;
                 self.limit("web requests", 60, 60)?;
@@ -661,7 +688,7 @@ fn about(st: &AppState, cfg: &ServerConfig) -> Value {
     let players: Vec<String> = rt.players.lock().unwrap().iter().cloned().collect();
     let started = *rt.started_at.lock().unwrap();
     json!({
-        "id": cfg.id, "name": cfg.name, "edition": cfg.edition, "type": cfg.flavor, "version": cfg.version, "port": cfg.port,
+        "id": cfg.id, "name": cfg.name, "edition": cfg.edition, "type": cfg.flavor, "version": cfg.version, "port": cfg.port, "ports": crate::ports::for_players(cfg),
         "status": rt.status(), "players": players, "startedAt": started, "cpu": cpu, "memory": memory, "memoryLimitMb": cfg.memory_mb,
         "maxPlayers": crate::runtime::max_players(st, cfg),
     })

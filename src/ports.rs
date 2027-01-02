@@ -24,6 +24,21 @@ pub fn of(cfg: &ServerConfig) -> Vec<u16> {
     v
 }
 
+/// The ports that people connect to, with what each is for.
+pub fn for_players(cfg: &ServerConfig) -> Vec<serde_json::Value> {
+    let mut out: Vec<(String, &str, u16)> = match cfg.edition {
+        Edition::Bot => vec![],
+        Edition::Game => crate::games::named_ports(cfg),
+        _ if pair(cfg) => vec![("Bedrock".into(), "udp", cfg.port)],
+        _ => vec![("Java".into(), "tcp", cfg.port)],
+    };
+    if cfg.bedrock_port > 0 && cfg.edition != Edition::Game {
+        out.push(("Bedrock".into(), "udp", cfg.bedrock_port));
+    }
+    out.extend(cfg.more_ports.iter().map(|p| ("Extra".into(), "both", *p)));
+    out.into_iter().map(|(name, protocol, port)| serde_json::json!({ "name": name, "protocol": protocol, "port": port })).collect()
+}
+
 /// The ports to open for its container.
 pub fn container_ports(st: &AppState, cfg: &ServerConfig) -> Vec<Port> {
     if cfg.edition == Edition::Game {

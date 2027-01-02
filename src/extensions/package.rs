@@ -13,6 +13,7 @@ pub const PERMISSIONS: &[(&str, &str, &str, bool)] = &[
     ("power", "Start, stop and restart servers", "Players are disconnected when it stops or restarts a server.", false),
     ("backups", "Make backups", "It can make new backups. It can't download, restore or delete them.", false),
     ("files.read", "Read server files", "It can read the files in a server's folder, like plugin settings, which can hold passwords. It can't change files.", true),
+    ("helpers", "Run a helper program next to your servers", "The program below, in a locked Docker container of its own for each server that has it turned on. It shares that server's network, so it can open the server to the internet, and can reach what the server can: the internet and your home network. It gets none of your files.", true),
     ("network", "Use the internet", "Only the websites listed here, and nothing on your home network.", false),
 ];
 
@@ -39,8 +40,53 @@ pub struct Manifest {
     /// Websites it may talk to, with the "network" permission.
     #[serde(default)]
     pub hosts: Vec<String>,
+    /// The program it runs next to servers, with the "helpers" permission.
+    #[serde(default)]
+    pub helper: Option<Helper>,
     #[serde(default)]
     pub settings: Vec<Field>,
+}
+
+/// A program from Docker's library that runs in a container of its own next to a server.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Helper {
+    pub image: String,
+    /// Given to the image's own start program.
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// Names of secrets that differ per server. Each is a file in the container, and the variable
+    /// NAME_FILE says where.
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default = "helper_memory")]
+    pub memory_mb: u32,
+}
+
+fn helper_memory() -> u32 {
+    128
+}
+
+impl Helper {
+    fn check(&self) -> Result<(), String> {
+        let name = |n: &str| !n.is_empty() && n.len() <= 40 && !n.starts_with(|c: char| c.is_ascii_digit()) && n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+        let text = |v: &str| v.len() <= 1000 && !v.chars().any(hidden);
+        if !crate::docker::image_ok(&self.image) {
+            return Err("extension.json: \"image\" in \"helper\" must be the name of a Docker image, like ghcr.io/someone/program:1.0".into());
+        }
+        if self.args.len() > 50 || self.env.len() > 50 || self.secrets.len() > 10 || !self.args.iter().chain(self.env.values()).all(|v| text(v)) {
+            return Err("extension.json: \"helper\" has too many or too long \"args\", \"env\" or \"secrets\"".into());
+        }
+        if let Some(n) = self.env.keys().chain(&self.secrets).find(|n| !name(n)) {
+            return Err(format!("extension.json: \"{n}\" in \"helper\" must be capitals, digits and _, like SECRET_KEY"));
+        }
+        if !(32..=1024).contains(&self.memory_mb) {
+            return Err("extension.json: \"memory_mb\" in \"helper\" must be 32 to 1024".into());
+        }
+        Ok(())
+    }
 }
 
 /// A setting the owner fills in on the Extensions page.
@@ -120,6 +166,12 @@ impl Manifest {
         }
         if m.hosts.is_empty() == m.permissions.iter().any(|p| p == "network") {
             return Err("extension.json: the \"network\" permission and \"hosts\" (the websites it talks to) go together".into());
+        }
+        if m.helper.is_none() == m.permissions.iter().any(|p| p == "helpers") {
+            return Err("extension.json: the \"helpers\" permission and \"helper\" (the program it runs) go together".into());
+        }
+        if let Some(h) = &m.helper {
+            h.check()?;
         }
         if m.settings.len() > 40 {
             return Err("extension.json: an extension can have 40 settings at most".into());
@@ -323,6 +375,13 @@ mod tests {
         assert!(with(r#""permissions":["network"]"#).is_err());
         assert!(with(r#""hosts":["a.com"]"#).is_err());
         assert!(with(r#""permissions":["network"],"hosts":["api.example.com"]"#).is_ok());
+        // A helper program and its permission go together too.
+        let helper = |h: &str| with(&format!(r#""permissions":["helpers"],"helper":{h}"#));
+        assert_eq!(helper(r#"{"image":"ghcr.io/a/b:1","secrets":["KEY"],"env":{"A_1":"x"}}"#).unwrap().helper.unwrap().memory_mb, 128);
+        assert!(with(r#""permissions":["helpers"]"#).is_err() && with(r#""helper":{"image":"a"}"#).is_err());
+        for bad in [r#"{"image":"-v /:/x"}"#, r#"{"image":"a","secrets":["../x"]}"#, r#"{"image":"a","env":{"a b":"x"}}"#, r#"{"image":"a","memory_mb":99999}"#, r#"{"image":"a","privileged":true}"#] {
+            assert!(helper(bad).is_err(), "{bad}");
+        }
         for bad in ["localhost", "127.0.0.1", "192.168.1.50", "nas.local", "*.example.com", "a.com/x", "a.com:80", "A.com", "[::1]"] {
             assert!(!valid_host(bad), "{bad}");
         }

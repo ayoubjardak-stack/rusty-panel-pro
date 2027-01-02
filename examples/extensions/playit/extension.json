@@ -1,0 +1,18 @@
+{
+  "api": 1,
+  "id": "playit",
+  "name": "playit.gg",
+  "version": "1.0.0",
+  "author": "Ayoub Jardak",
+  "description": "Lets players join without opening ports on your router. It runs playit.gg's own program in a Docker container next to each server you connect.",
+  "website": "https://playit.gg",
+  "permissions": ["servers.read", "helpers", "network"],
+  "hosts": ["api.playit.gg"],
+  "helper": {
+    "image": "ghcr.io/playit-cloud/playit-agent:latest",
+    "args": ["--socket-path", "/tmp/playit.sock"],
+    "env": { "CERT_DIR": "/tmp/certs" },
+    "secrets": ["SECRET_KEY"],
+    "memory_mb": 128
+  }
+}

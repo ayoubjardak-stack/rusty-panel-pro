@@ -812,6 +812,9 @@ pub struct ExtensionState {
     /// Websites the owner allowed.
     #[serde(default)]
     pub hosts: Vec<String>,
+    /// The image of the helper program the owner allowed. Empty for none.
+    #[serde(default)]
+    pub helper_image: String,
     /// Every server, also ones made later. Otherwise only `servers`.
     #[serde(default)]
     pub all_servers: bool,

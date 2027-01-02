@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-beta.6
+
+- A playit.gg extension: players can join without opening ports on your router. It runs playit.gg's own program in a Docker container next to each server you connect.
+- Add it in Games and extensions, Panel extensions. You need your own playit.gg account. Its page shows the steps, what to fill in on playit.gg, and the address for your players.
+- Extensions can run a helper program next to a server, when you allow it. It shares that one server's network and gets none of its files.
+- After an update nothing changes until you add the extension.
+
 ## 0.1.0-beta.5
 
 - A timer that stops a server when nobody is on it: 10 minutes, or your own time. Each server can have its own.

@@ -42,6 +42,19 @@
       "file": "player-greeter-1.0.0.zip",
       "sha256": "fce87b12942e6c92c0b2b9ce56001ac009ff84fb2907eee3f9bbc6c5f205801e",
       "size": 3185
+    },
+    {
+      "kind": "panel",
+      "id": "playit",
+      "name": "playit.gg",
+      "version": "1.0.0",
+      "author": "Ayoub Jardak",
+      "description": "Lets players join without opening ports on your router. It runs playit.gg's own program in a Docker container next to each server you connect.",
+      "note": "",
+      "arch": [],
+      "file": "playit-1.0.0.zip",
+      "sha256": "cb1c1ddfc7179db43feecda418661177c1c1d717f50ad874c30975b2b7c7db1c",
+      "size": 7249
     }
   ]
 }

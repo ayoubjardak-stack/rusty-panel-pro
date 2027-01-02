@@ -24,7 +24,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 pub const LABEL: &str = "rustypanelpro.server";
 /// Which panel made it, so that two panels on one computer leave each other's servers alone.
 const PANEL: &str = "rustypanelpro.panel";
-/// "server", or "step" for one that sets a server up.
+/// "server", "step" for one that sets a server up, or "helper" for an extension's program next to one.
 const KIND: &str = "rustypanelpro.kind";
 /// The network of servers. Containers on it can't reach each other.
 const NETWORK: &str = "rustypanelpro";
@@ -151,7 +151,7 @@ pub async fn ensure_image(image: &str, refresh: bool, rt: &Runtime) -> Result<()
     if !here {
         rt.push(format!("[Panel] Getting {image} from Docker's library. It's kept for your other servers too..."));
     }
-    match pull(&d, image, rt).await {
+    match pull(&d, image, &|l| rt.push(l), &|| rt.cancel_requested()).await {
         Ok(()) => Ok(()),
         Err(e) if e.to_string() == crate::install::CANCELLED => Err(e),
         // An older copy still works when the library can't be reached.
@@ -163,7 +163,7 @@ pub async fn ensure_image(image: &str, refresh: bool, rt: &Runtime) -> Result<()
     }
 }
 
-async fn pull(d: &Docker, image: &str, rt: &Runtime) -> Result<()> {
+async fn pull(d: &Docker, image: &str, say: &(dyn Fn(String) + Sync), cancelled: &(dyn Fn() -> bool + Sync)) -> Result<()> {
     let (name, tag) = match image.rsplit_once(':') {
         Some((n, t)) if !t.contains('/') && !image.contains('@') => (n, t),
         _ => (image, if image.contains('@') { "" } else { "latest" }),
@@ -181,7 +181,7 @@ async fn pull(d: &Docker, image: &str, rt: &Runtime) -> Result<()> {
             Ok(Some(x)) => Some(x.map_err(nice)?),
             Err(_) => None,
         };
-        if rt.cancel_requested() {
+        if cancelled() {
             return Err(crate::install::CANCELLED.into());
         }
         let Some(x) = next else { continue };
@@ -196,7 +196,7 @@ async fn pull(d: &Docker, image: &str, rt: &Runtime) -> Result<()> {
         if last.elapsed() > Duration::from_secs(3) && !layers.is_empty() {
             last = Instant::now();
             let (c, t) = layers.values().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-            rt.push(format!("[Panel] Downloaded {} of {} MB", crate::install::mb(c.max(0) as u64), crate::install::mb(t.max(0) as u64)));
+            say(format!("[Panel] Downloaded {} of {} MB", crate::install::mb(c.max(0) as u64), crate::install::mb(t.max(0) as u64)));
         }
     }
 }
@@ -605,6 +605,10 @@ pub async fn find_running() -> Result<Vec<(String, Found)>> {
     for c in all {
         let (Some(id), Some(labels)) = (c.id, c.labels) else { continue };
         let server = labels.get(LABEL).cloned().unwrap_or_default();
+        // A helper stays with its server. extensions::helpers looks after those.
+        if labels.get(KIND).map(String::as_str) == Some("helper") {
+            continue;
+        }
         if labels.get(KIND).map(String::as_str) != Some("server") {
             let _ = remove(&d, &id).await;
             continue;
@@ -644,6 +648,152 @@ pub async fn forget_network(index: u8) {
         }
         let _ = d.remove_network(&name).await;
     }
+}
+
+// ---------- helpers: an extension's program next to a server ----------
+
+const EXTENSION: &str = "rustypanelpro.extension";
+/// The server's container whose network it shares.
+const BESIDE: &str = "rustypanelpro.beside";
+/// Changes when the helper has to be made again.
+const SETUP: &str = "rustypanelpro.setup";
+
+/// A helper to run. It has its own file system, memory limit and processes, and only the server's
+/// network: inside, 127.0.0.1 is that server and no other, and never this computer.
+#[derive(Clone, Debug)]
+pub struct Helper {
+    pub extension: String,
+    pub server: String,
+    /// The id of the running server's container.
+    pub beside: String,
+    pub image: String,
+    pub uid: u32,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    /// Secrets: (the file on the computer, its name).
+    pub secrets: Vec<(PathBuf, String)>,
+    pub memory_mb: u32,
+    pub setup: String,
+}
+
+/// A helper's container, as it is now.
+#[derive(Clone, Debug)]
+pub struct HelperSeen {
+    pub id: String,
+    pub extension: String,
+    pub server: String,
+    pub beside: String,
+    pub setup: String,
+    pub running: bool,
+}
+
+pub fn helper_name(server: &str, extension: &str) -> String {
+    format!("{}-x-{extension}", container_name(server))
+}
+
+fn helper_body(h: &Helper, volumes: &[String]) -> Result<ContainerCreateBody> {
+    let uid = if h.uid == 0 { crate::jail::own_uid() } else { h.uid };
+    if uid == 0 {
+        return Err("a helper is never run as root".into());
+    }
+    let mut env = vec![("HOME".to_string(), "/tmp".to_string()), ("TERM".into(), "dumb".into())];
+    env.extend(h.env.iter().cloned());
+    let mut binds = vec![bind(&passwd(uid)?, "/etc/passwd", "ro,z")?];
+    for (file, name) in &h.secrets {
+        binds.push(bind(file, &format!("/run/secrets/{name}"), "ro,z")?);
+        env.push((format!("{name}_FILE"), format!("/run/secrets/{name}")));
+    }
+    let memory = h.memory_mb.max(32) as i64 * 1024 * 1024;
+    // The image's own volumes would be folders on the disk with no limit, so they're in memory.
+    let mut tmpfs = HashMap::from([("/tmp".to_string(), "rw,noexec,nosuid,nodev,size=32m,mode=1777".to_string())]);
+    tmpfs.extend(volumes.iter().filter(|v| v.starts_with('/') && v.len() > 1).map(|v| (v.clone(), "rw,noexec,nosuid,nodev,size=16m,mode=1777".to_string())));
+    Ok(ContainerCreateBody {
+        image: Some(h.image.clone()),
+        cmd: (!h.args.is_empty()).then(|| h.args.clone()),
+        user: Some(format!("{uid}:{uid}")),
+        env: Some(env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
+        healthcheck: Some(bollard::models::HealthConfig { test: Some(vec!["NONE".into()]), ..Default::default() }),
+        labels: Some(
+            [(LABEL, h.server.as_str()), (PANEL, panel_id()), (KIND, "helper"), (EXTENSION, &h.extension), (BESIDE, &h.beside), (SETUP, &h.setup)]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+        ),
+        host_config: Some(HostConfig {
+            binds: Some(binds),
+            memory: Some(memory),
+            memory_swap: Some(memory),
+            nano_cpus: Some(1_000_000_000),
+            pids_limit: Some(256),
+            cap_drop: Some(vec!["ALL".into()]),
+            security_opt: Some(vec!["no-new-privileges".into()]),
+            privileged: Some(false),
+            readonly_rootfs: Some(true),
+            tmpfs: Some(tmpfs),
+            network_mode: Some(format!("container:{}", h.beside)),
+            userns_mode: Some("host".into()),
+            restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), maximum_retry_count: None }),
+            log_config: Some(HostConfigLogConfig { typ: Some("json-file".into()), config: Some(HashMap::from([("max-size".to_string(), "1m".to_string()), ("max-file".to_string(), "1".to_string())])) }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+/// Every helper this panel made, also the ones that ended.
+pub async fn helpers() -> Result<Vec<HelperSeen>> {
+    let filters = HashMap::from([("label".to_string(), vec![format!("{PANEL}={}", panel_id()), format!("{KIND}=helper")])]);
+    let all = client()?.list_containers(Some(ListContainersOptionsBuilder::new().all(true).filters(&filters).build())).await.map_err(nice)?;
+    Ok(all
+        .into_iter()
+        .filter_map(|c| {
+            let l = c.labels?;
+            let of = |k: &str| l.get(k).cloned().unwrap_or_default();
+            Some(HelperSeen { id: c.id?, extension: of(EXTENSION), server: of(LABEL), beside: of(BESIDE), setup: of(SETUP), running: c.state.is_some_and(|s| s.to_string() == "running") })
+        })
+        .collect())
+}
+
+pub async fn has_image(image: &str) -> Result<bool> {
+    match client()?.inspect_image(image, None::<InspectImageOptions>).await {
+        Ok(_) => Ok(true),
+        Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => Ok(false),
+        Err(e) => Err(nice(e)),
+    }
+}
+
+/// Get an image's newest build, without a console to show the progress in.
+pub async fn fetch_image(image: &str) -> Result<()> {
+    pull(&client()?, image, &|_| (), &|| false).await
+}
+
+pub async fn start_helper(h: &Helper) -> Result<()> {
+    let d = client()?;
+    let image = d.inspect_image(&h.image, None::<InspectImageOptions>).await.map_err(nice)?;
+    let volumes: Vec<String> = image.config.and_then(|c| c.volumes).map(|v| v.into_iter().map(|v| v.to_string()).collect()).unwrap_or_default();
+    let name = helper_name(&h.server, &h.extension);
+    remove(&d, &name).await?;
+    let id = d.create_container(Some(CreateContainerOptionsBuilder::new().name(&name).build()), helper_body(h, &volumes)?).await.map_err(nice)?.id;
+    if let Err(e) = d.start_container(&id, None::<StartContainerOptions>).await {
+        let _ = remove(&d, &id).await;
+        return Err(nice(e));
+    }
+    Ok(())
+}
+
+pub async fn remove_helper(id: &str) -> Result<()> {
+    remove(&client()?, id).await
+}
+
+/// The last lines a helper wrote. None when it has no container.
+pub async fn helper_log(name: &str, lines: usize) -> Option<Vec<String>> {
+    let d = client().ok()?;
+    d.inspect_container(name, None::<InspectContainerOptions>).await.ok()?;
+    let mut log = d.logs(name, Some(LogsOptionsBuilder::new().stdout(true).stderr(true).tail(&lines.to_string()).build()));
+    let mut out = Vec::new();
+    while let Some(Ok(l)) = log.next().await {
+        out.extend(String::from_utf8_lossy(&l.into_bytes()).lines().map(|l| l.chars().take(2000).collect::<String>()));
+    }
+    Some(out)
 }
 
 // ---------- steps that set a server up ----------
@@ -743,5 +893,23 @@ mod tests {
             assert!(body(&s, "server", 4, true).is_err(), "never as root");
         }
         assert_eq!(container_name(&s.server), "rpp-1a2b3c4d");
+    }
+
+    #[test]
+    fn a_helper_is_locked_down_too() {
+        let _ = DATA.set((std::env::temp_dir().join("rpp-docker-test"), "t".into()));
+        let h = Helper { extension: "playit".into(), server: "1a2b3c4d-5e6f".into(), beside: "abc".into(), image: "x".into(), uid: 1_900_000_009, args: vec![], env: vec![], secrets: vec![(std::env::temp_dir(), "KEY".into())], memory_mb: 128, setup: "1".into() };
+        let b = helper_body(&h, &["/var/lib/x".into(), "/".into()]).unwrap();
+        let c = b.host_config.unwrap();
+        // Its network is the server's own, so it opens no ports and sees no other server.
+        assert_eq!(c.network_mode.as_deref(), Some("container:abc"));
+        assert!(c.port_bindings.is_none() && c.cap_drop.unwrap() == ["ALL"] && c.readonly_rootfs == Some(true) && c.privileged == Some(false));
+        assert_eq!((c.memory, c.memory_swap, c.pids_limit), (Some(128 << 20), Some(128 << 20), Some(256)));
+        assert_eq!(b.user.as_deref(), Some("1900000009:1900000009"));
+        assert!(b.env.unwrap().contains(&"KEY_FILE=/run/secrets/KEY".to_string()));
+        assert!(c.binds.unwrap().iter().all(|b| b.ends_with(":ro,z") && !b.contains("docker.sock")));
+        let t = c.tmpfs.unwrap();
+        assert!(t.contains_key("/var/lib/x") && !t.contains_key("/"));
+        assert_ne!(helper_name(&h.server, "step"), format!("{}-step", container_name(&h.server)));
     }
 }

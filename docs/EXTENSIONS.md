@@ -45,8 +45,9 @@ Limits: 10 MB packed, 20 MB unpacked, 200 files, 4 MB of JavaScript.
 }
 ```
 
+- `helper` is for the `helpers` permission, see [Helpers](#helpers).
 - `api` is 1. `id` is small letters, digits and dashes. Never change the `id` after people use your extension.
-- `description`, `author`, `website` (https only), `permissions`, `hosts` and `settings` can be left out.
+- `description`, `author`, `website` (https only), `permissions`, `hosts`, `helper` and `settings` can be left out.
 - A setting's `type` is `text`, `long` (several lines), `number`, `switch`, `choice` (with `"options": ["a", "b"]`) or `secret`. A secret is never shown again in the panel, and can't have a default. When the owner saves a setting, your extension starts again with the new values.
 
 ## Permissions
@@ -61,6 +62,7 @@ An extension can do nothing with the servers or the internet until the panel's o
 | `power` | `servers.start`, `servers.stop`, `servers.restart` |
 | `backups` | `servers.backup` |
 | `files.read` | `servers.files`, `servers.readFile` |
+| `helpers` | `panel.helpers`: run the program in `helper` in a container next to a server |
 | `network` | `panel.fetch`, only to the websites in `hosts` |
 
 If the owner left one out, the call throws a `PanelError` that says so. `panel.info.permissions` lists what you got.
@@ -104,10 +106,11 @@ A server looks like this:
 
 ```js
 { id, name, edition: "java", type: "paper", version: "26.4.1", port: 25565, status: "running",
+  ports: [{ name: "Java", protocol: "tcp", port: 25565 }],
   players: ["Ayub"], maxPlayers: 20, startedAt: 1767110400, cpu: 12.5, memory: 2147483648, memoryLimitMb: 4096 }
 ```
 
-`edition` is `java`, `bedrock` or `bot`. `status` is `stopped`, `installing`, `starting`, `running` or `stopping`. `start`, `stop`, `restart` and `backup` only begin the work. The `start`, `stop` and `backup` events tell you when it's done.
+`edition` is `java`, `bedrock`, `game` or `bot`. `ports` are the ones people connect to, and `protocol` is `tcp`, `udp` or `both`. `status` is `stopped`, `installing`, `starting`, `running` or `stopping`. `start`, `stop`, `restart` and `backup` only begin the work. The `start`, `stop` and `backup` events tell you when it's done.
 
 With bots you can only see their status and start or stop them. Their terminal and files stay private.
 
@@ -145,6 +148,44 @@ const data = r.json();
 ```
 
 Only `https://` and only the websites in `hosts`, by their exact name. A redirect isn't followed: you get it as the answer. Answers can be 1 MB. Addresses on the owner's home network are refused. An owner who wants to allow one adds `RPP_EXTENSION_LOCAL_HOSTS=name.example.com` to `/etc/rusty-panel-pro.env` and restarts the panel.
+
+### Helpers
+
+A helper is a program from Docker's library that runs next to a server, like a tunnel that lets players in without opening the router. The [playit](../examples/extensions/playit) extension is a full example. Helpers need Rusty Panel Pro 0.1.0-beta.6 or newer.
+
+Name the program in `extension.json`:
+
+```json
+"permissions": ["helpers"],
+"helper": {
+  "image": "ghcr.io/someone/tunnel:1.0",
+  "args": ["--verbose"],
+  "env": { "MODE": "game" },
+  "secrets": ["SECRET_KEY"],
+  "memory_mb": 128
+}
+```
+
+The owner sees the image before they allow it. An update with another image asks them again. Only `image` is needed. `memory_mb` is 32 to 1024, and 128 when it's left out.
+
+```js
+panel.helpers.list()      // [{ server, on, status, error, secrets: ["SECRET_KEY"] }]
+panel.helpers.set(id, { on: true, secrets: { SECRET_KEY: "abc" } })
+panel.helpers.set(id, { on: false })   // stop it, and keep its secrets
+panel.helpers.secrets(id)              // { SECRET_KEY: "abc" }
+panel.helpers.log(id, 50)              // its last 50 lines (500 at most)
+panel.helpers.remove(id)               // stop it and forget its secrets
+```
+
+- Each server has a helper container of its own. It starts and stops with the server, and starts again by itself when it fails.
+- It shares that one server's network: in the helper, `127.0.0.1` is the server, not the computer. It can reach what the server can, also the home network, but not another server's container. It gets none of the server's files.
+- A secret is a file that only the helper can read. The variable with `_FILE` behind its name says where it is: `SECRET_KEY_FILE=/run/secrets/SECRET_KEY`.
+- It runs as a normal user with a read-only system, one processor core at most, and can write only in `/tmp` and the image's own volumes. Those are in memory, so they're empty after each start.
+- `status` is `off`, `waiting` (the server isn't running), `getting` (the image is downloading), `starting`, `running` or `failed`, with the reason in `error`.
+- The image is looked up once a day. A newer one is used the next time the helper starts.
+- While you answer a normal user's page, `set`, `secrets` and `remove` need that user's right to change the config.
+- Its memory comes on top of the server's, and isn't counted in a customer's plan.
+- Bots can't have helpers.
 
 ### The rest
 

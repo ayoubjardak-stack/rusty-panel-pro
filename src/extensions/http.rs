@@ -34,8 +34,17 @@ fn permissions(m: &package::Manifest) -> Vec<Value> {
     package::PERMISSIONS
         .iter()
         .filter(|(id, ..)| m.permissions.iter().any(|p| p == id))
-        .map(|(id, name, note, risky)| json!({ "id": id, "name": name, "note": note, "risky": risky, "hosts": if *id == "network" { m.hosts.clone() } else { vec![] } }))
+        .map(|(id, name, note, risky)| json!({ "id": id, "name": name, "note": note, "risky": risky, "hosts": match *id {
+            "network" => m.hosts.clone(),
+            "helpers" => m.helper.iter().map(|h| h.image.clone()).collect(),
+            _ => vec![],
+        } }))
         .collect()
+}
+
+/// The image of its helper program, when the owner allows that.
+fn helper_image(m: &package::Manifest, granted: &[String]) -> String {
+    m.helper.as_ref().filter(|_| granted.iter().any(|p| p == "helpers")).map(|h| h.image.clone()).unwrap_or_default()
 }
 
 /// Memory a process uses, in bytes.
@@ -147,7 +156,8 @@ pub async fn review_bytes(st: &AppState, user: &AuthUser, bytes: Vec<u8>) -> Api
         json!({
             "version": old.as_ref().map(|o| o.version.clone()), "author": old.as_ref().map(|o| o.author.clone()),
             "granted": s.granted, "all_servers": s.all_servers, "servers": s.servers,
-            "new": m.permissions.iter().filter(|p| !had(p)).cloned().collect::<Vec<_>>(),
+            // Another program is as new as a permission it didn't have.
+            "new": m.permissions.iter().filter(|p| !had(p) || (*p == "helpers" && m.helper.as_ref().is_some_and(|h| h.image != s.helper_image))).cloned().collect::<Vec<_>>(),
             "new_hosts": m.hosts.iter().filter(|h| !s.hosts.contains(h)).cloned().collect::<Vec<_>>(),
         })
     });
@@ -187,6 +197,7 @@ pub async fn install(State(st): State<AppState>, user: AuthUser, Json(b): Json<I
         id: m.id.clone(),
         enabled: true,
         hosts: if granted.iter().any(|p| p == "network") { m.hosts.clone() } else { vec![] },
+        helper_image: helper_image(&m, &granted),
         granted,
         all_servers: b.all_servers,
         servers: b.servers,
@@ -234,6 +245,7 @@ pub async fn change(State(st): State<AppState>, user: AuthUser, Path(id): Path<S
         if let Some(v) = &c.granted {
             e.granted = m.permissions.iter().filter(|p| v.contains(p)).cloned().collect();
             e.hosts = if e.granted.iter().any(|p| p == "network") { m.hosts.clone() } else { vec![] };
+            e.helper_image = helper_image(&m, &e.granted);
             did.push("permissions");
         }
         if let Some(v) = c.all_servers {
@@ -256,6 +268,7 @@ pub async fn change(State(st): State<AppState>, user: AuthUser, Path(id): Path<S
     })?;
     crate::events::audit(&st, &user.0.username, "Changed an extension", "", &format!("{}: {}", m.name, did.join(", ")));
     if on { launch(&st, &id) } else { halt(&id) }
+    super::helpers::look();
     Ok(Json(describe(&st, &find(&st, &id)?)))
 }
 
@@ -274,6 +287,7 @@ pub async fn remove(State(st): State<AppState>, user: AuthUser, Path(id): Path<S
     find(&st, &id)?;
     super::forget(&id);
     st.store.write(|d| d.extensions.retain(|e| e.id != id))?;
+    super::helpers::forget(&id);
     let dir = folder(&st, &id);
     if dir.exists() {
         std::fs::remove_dir_all(dir)?;
