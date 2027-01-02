@@ -1,0 +1,6 @@
+{
+  "version": "0.1.0-beta.6",
+  "date": "2027-01-02",
+  "notes": "A playit.gg extension: players can join without opening ports on your router. It runs playit.gg's own program in a Docker container next to each server you connect.",
+  "crossplay_max": "26.3"
+}
